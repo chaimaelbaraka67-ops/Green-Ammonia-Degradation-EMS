@@ -1,0 +1,457 @@
+%% ================================================================
+%  CASE 2 - TULLY ET AL. (2025) MODEL OVER 10 YEARS (2014-2023)
+%  New-site application | One continuous 87,600-hour optimization | BAT flexibility
+%
+%  Renewable input: total_res_power.xlsx (sheet 'Total power')
+%  Time step: 1 hour
+%
+%  The physical model is IDENTICAL to Case 1. The only change is the horizon:
+%  one continuous 10-year run instead of one representative year.
+%
+%  Implemented:
+%   1. Renewable electricity input (2014-2023)
+%   2. Power split: 93.3 % to the PEM electrolyzer, 6.7 % to ASU + HBR
+%   3. PEM hydrogen generation, 55 kWh/kg H2
+%   4. HBR sizing (Eq. 6 and corrected Eq. 7) from the 10-year mean and maximum
+%   5. Minimum hydrogen storage optimization (Eq. 10) over 87,600 hours
+%   6. Ammonia and nitrogen from Tully's Fig. 3 mass fractions
+%      (0.18 kg H2 + 0.82 kg N2 -> 1 kg NH3)
+%   7. Battery as a discrete integrator (Eq. 8), charged and discharged
+%      proportionally to the hydrogen storage; capacity = maximum storage state
+%   8. Verification, yearly summary and plots
+%
+%  NOT included:
+%   - PEM degradation
+%   - LCOA
+%
+%  IMPLEMENTATION ASSUMPTIONS (same as Case 1, except A5-A7):
+%   A1. Hourly power split P_EL = 0.933 P_RE, g_P = 0.067 P_RE. Inferred from the
+%       933 MW rating of a 1 GW plant (Table 2) and "operates proportionally to the
+%       wind and solar generation" (Sec. 3.1).
+%   A2. Battery storage was modeled as an ideal discrete integrator (Eq. 8) and assumed
+%       to operate proportionally to hydrogen storage (g_P = e_aux g, d_P = e_aux d,
+%       e_aux = 3.87544 kWh/kg H2), with excess auxiliary electricity curtailed to
+%       preserve proportional operation. Capacity = maximum storage state.
+%   A3. Corrected Eq. 7: d_min = (1 - f_T) d_max (printed equation has f_T).
+%   A4. Ramp limit (Eq. 10e) only between consecutive hours inside the horizon.
+%   A5. Horizon = 10 years (87,600 h). The storage is cyclic over the whole decade:
+%       M_0 = M_87600. Hydrogen may be carried over from one year to the next.
+%   A6. The HBR is sized from the 10-year mean and maximum hydrogen production.
+%   A7. The dataset has 365-day years (29 February is not included in 2016 and 2020);
+%       28 February 23:00 is followed directly by 1 March 00:00.
+%% ================================================================
+
+clear;
+clc;
+close all;
+
+%% 1. PARAMETERS
+
+years_sim = 2014:2023;
+n_years = numel(years_sim);
+dt = 1;                    % hours
+
+% Generation capacities (MW)                                   [Tully Table 2]
+P_wind_rated = 500;
+P_solar_rated = 500;
+P_RES_rated = P_wind_rated + P_solar_rated;
+
+% Generation allocation (assumption A1)
+P_EL_rated = 933;          % MW
+P_aux_rated = 67;          % MW
+
+fraction_EL = P_EL_rated / P_RES_rated;      % 0.933
+fraction_aux = P_aux_rated / P_RES_rated;    % 0.067
+
+% PEM electrolysis                                             [Sec. 3.1]
+SEC_H2 = 55;               % kWh/kg H2
+
+% Ammonia production: mass fractions from Tully Fig. 3
+H2_mass_fraction = 0.18;   % kg H2 per kg NH3
+N2_mass_fraction = 0.82;   % kg N2 per kg NH3
+
+NH3_per_H2 = 1/H2_mass_fraction;                   % 5.56 kg NH3 per kg H2
+N2_per_H2  = N2_mass_fraction/H2_mass_fraction;    % 4.56 kg N2 per kg H2
+
+% Process electricity                                          [Sec. 3.2]
+SEC_HBR = 0.6;             % kWh/kg NH3
+SEC_ASU = 0.119;           % kWh/kg N2
+
+% ASU + HBR electricity per kg H2 fed to the reactor
+SEC_aux_per_H2 = NH3_per_H2*SEC_HBR + N2_per_H2*SEC_ASU;     % = 3.87544 kWh/kg H2 (full value kept)
+
+% BAT flexibility                                              [Table 3]
+fT = 0.40;                 % Turndown flexibility
+fR = 0.20;                 % Ramping flexibility
+
+%% 2. IMPORT RENEWABLE ELECTRICITY
+
+filename = 'total_res_power.xlsx';
+
+assert(isfile(filename), ...
+    'Excel file not found. Put it in the MATLAB current folder.');
+
+% Columns of the Total power sheet:
+% A = Year, B = Month, C = Day, D = Hour (LST)
+% E = wind power (MW), F = solar power (MW), G = total renewable power (MW)
+
+data = readmatrix(filename, 'Sheet', 'Total power');
+
+assert(size(data,2) >= 7, ...
+    'The Total power sheet must contain at least 7 columns.');
+
+% Keep only rows with valid numbers (drops a header row if it was read)
+valid = all(isfinite(data(:,1:7)), 2);
+data = data(valid,:);
+
+% Keep the simulated years
+rows_sim = ismember(data(:,1), years_sim);
+data = data(rows_sim,:);
+
+N = 8760*n_years;          % 87,600 hours
+assert(size(data,1) == N, ...
+    'Expected exactly 8760 hourly records for each of the 10 years.');
+
+year_col = data(:,1);
+for y = years_sim
+    assert(nnz(year_col == y) == 8760, ...
+        'Year %d must contain exactly 8760 hourly records.', y);
+end
+
+P_wind  = data(:,5);
+P_solar = data(:,6);
+P_RES   = data(:,7);
+hour_of_day = data(:,4);
+
+assert(all(hour_of_day >= 0 & hour_of_day <= 23), ...
+    'Invalid hour column.');
+
+% Every hour once, in chronological order (the LP needs consecutive hours).
+% The only allowed jumps are 28 Feb 23:00 -> 1 Mar 00:00 in leap years (A7).
+t_stamp = datetime(data(:,1), data(:,2), data(:,3)) + hours(hour_of_day);
+assert(t_stamp(1) == datetime(years_sim(1),1,1,0,0,0), ...
+    'The horizon must start at 1 January 2014, hour 0.');
+assert(t_stamp(end) == datetime(years_sim(end),12,31,23,0,0), ...
+    'The horizon must end at 31 December 2023, hour 23.');
+
+step = diff(t_stamp);
+leap_jump = (step == hours(25)) & (month(t_stamp(2:end)) == 3) & ...
+            (day(t_stamp(2:end)) == 1) & (hour(t_stamp(2:end)) == 0);
+assert(all(step == hours(1) | leap_jump), ...
+    'Hours are missing, repeated or out of order.');
+assert(nnz(leap_jump) == nnz(mod(years_sim,4) == 0), ...
+    'Unexpected number of skipped leap days.');
+
+% Verify renewable power balance
+power_error = max(abs(P_RES - P_wind - P_solar));
+
+assert(power_error < 1e-5, ...
+    'Wind + solar does not match total renewable power.');
+
+assert(all(P_RES >= -1e-8), ...
+    'Negative renewable power detected.');
+
+fprintf('\nRenewable data imported successfully.\n');
+fprintf('Years: %d-%d\n', years_sim(1), years_sim(end));
+fprintf('Hours: %d\n', N);
+
+%% 3. ELECTRICITY ALLOCATION AND HYDROGEN GENERATION
+
+P_EL = fraction_EL * P_RES;     % MW to the electrolyzer
+g_P  = fraction_aux * P_RES;    % MW power feedstock for ASU + HBR
+
+assert(all(P_EL <= P_EL_rated + 1e-8), ...
+    'Electrolyzer rating exceeded.');
+
+% Hydrogen production (kg/h)
+g = P_EL * 1000 / SEC_H2;
+
+E_RES_GWh = sum(P_RES)*dt/1000;
+E_EL_GWh = sum(P_EL)*dt/1000;
+
+H2_generated_kg = sum(g)*dt;
+
+% Mean and maximum H2 production rates over the 10 years (A6)
+mu = mean(g);
+gmax = max(g);
+
+assert(gmax > 0, 'Hydrogen generation must be positive.');
+
+%% 4. HBR SIZING - TULLY EQUATIONS (6) AND (7)
+
+Dmax = mu / (1 + (mu/gmax - 1)*fT);   % kg H2/h, Eq. (6)
+Dmin = (1-fT)*Dmax;                   % corrected Eq. (7)
+Rmax = fR*Dmax;                       % kg H2/h per hour
+
+assert(abs(Dmin/Dmax - (1-fT)) < 1e-10, ...
+    'Turndown relationship is inconsistent.');
+
+fprintf('\nHBR operating range (sized from 10 years):\n');
+fprintf('Dmin = %.3f kg H2/h\n', Dmin);
+fprintf('Dmax = %.3f kg H2/h\n', Dmax);
+fprintf('Ramp = %.3f kg H2/h per hour\n', Rmax);
+
+%% 5. LINEAR OPTIMIZATION - MINIMUM H2 STORAGE (Eq. 10) OVER 87,600 HOURS
+%
+% x = [d(1:N); M(1:N); S]
+%
+% minimize S                                                (10a)
+% M(t) <= S                                                 (10b)
+% M(t) = M(t-1) + [g(t)-d(t)]*dt                            (10c)
+% Dmin <= d(t) <= Dmax                                      (10d)
+% |d(t)-d(t-1)| <= Rmax          for t = 2..N               (10e)
+% M(t) >= 0                                                 (10f)
+% M(N) = M(0)  (cyclic over the whole decade)               (10g)
+
+nvar = 2*N + 1;
+
+idx_d = 1:N;
+idx_M = N+1:2*N;
+idx_S = 2*N+1;
+
+previous = [N, 1:N-1];   % previous hour (hour 1 -> hour N) for the mass balance
+
+f = zeros(nvar,1);
+f(idx_S) = 1;
+
+% 5.1 Hydrogen balance
+t_all = (1:N)';
+
+rows = [t_all; t_all; t_all];
+cols = [idx_M(t_all)'; idx_M(previous)'; idx_d(t_all)'];
+vals = [ones(N,1); -ones(N,1); dt*ones(N,1)];
+
+Aeq = sparse(rows,cols,vals,N,nvar);
+beq = dt*g;
+
+% 5.2 Storage capacity: M(t) - S <= 0
+A_storage = sparse([t_all; t_all], [idx_M(t_all)'; idx_S*ones(N,1)], ...
+                   [ones(N,1); -ones(N,1)], N, nvar);
+b_storage = zeros(N,1);
+
+% 5.3 Ramping between consecutive hours, t = 2..N
+t_ramp = (2:N)';
+r_ramp = (1:N-1)';
+
+A_ramp = sparse([r_ramp; r_ramp], [idx_d(t_ramp)'; idx_d(t_ramp-1)'], ...
+                [ones(N-1,1); -ones(N-1,1)], N-1, nvar);
+
+A = [A_storage; A_ramp; -A_ramp];
+b = [b_storage; Rmax*ones(N-1,1); Rmax*ones(N-1,1)];
+
+% 5.4 Bounds
+lb = zeros(nvar,1);
+ub = inf(nvar,1);
+lb(idx_d) = Dmin;
+ub(idx_d) = Dmax;
+
+% 5.5 Solve
+options = optimoptions('linprog', ...
+    'Display','final', ...
+    'ConstraintTolerance',1e-7, ...
+    'OptimalityTolerance',1e-7);
+
+fprintf('\nSolving the 10-year LP (%d variables)...\n', nvar);
+[x,fval,exitflag,output] = linprog(f,A,b,Aeq,beq,lb,ub,options);
+
+assert(exitflag == 1, ...
+    'Optimization did not reach a confirmed optimum.');
+
+%% 6. EXTRACT OPTIMAL RESULTS
+
+d = x(idx_d);
+M = x(idx_M);
+S = x(idx_S);
+
+assert(abs(S - max(M)) < 1e-6*max(S,1), ...
+    'Optimized hydrogen capacity differs from maximum inventory.');
+
+H2_storage_tonnes = S/1000;
+[~, k_max] = max(M);
+
+H2_consumed_kg = sum(d)*dt;
+
+NH3_rate = d*NH3_per_H2;        % kg NH3/h
+N2_rate  = d*N2_per_H2;         % kg N2/h
+
+NH3_total_tonnes = sum(NH3_rate)*dt/1000;
+N2_total_tonnes  = sum(N2_rate)*dt/1000;
+
+%% 7. BATTERY - DISCRETE INTEGRATOR, PROPORTIONAL TO THE H2 STORAGE (Eq. 8)
+
+P_HBR_MW = NH3_rate*SEC_HBR/1000;
+P_ASU_MW = N2_rate*SEC_ASU/1000;
+
+d_P = P_HBR_MW + P_ASU_MW;                 % MW, = e_aux * d
+g_P_battery = g*SEC_aux_per_H2/1000;       % MW, = e_aux * g
+
+P_curtailed = g_P - g_P_battery;           % part of the 6.7 % share not needed, MW
+assert(all(P_curtailed >= -1e-9), ...
+    'The 6.7 percent power share does not cover the power that comes with the hydrogen.');
+
+net = g_P_battery - d_P;                   % MW, positive = charging
+E_start = M(end)*SEC_aux_per_H2/1000;      % cyclic like the hydrogen storage
+E_battery = E_start + cumsum(net*dt);
+
+battery_capacity_MWh = max(E_battery);
+battery_max_discharge_MW = max(0, max(-net));
+curtailed_GWh = sum(P_curtailed)*dt/1000;
+
+%% 8. VERIFICATION
+
+M_previous = [M(end); M(1:end-1)];
+mass_residual = M - M_previous - (g-d)*dt;
+max_mass_error = max(abs(mass_residual));
+assert(max_mass_error < 1e-4, 'Hydrogen mass balance violated.');
+
+assert(all(M >= -1e-5), 'Negative hydrogen storage detected.');
+assert(all(M <= S+1e-5), 'Storage capacity constraint violated.');
+assert(all(d >= Dmin-1e-5), 'HBR minimum operating load violated.');
+assert(all(d <= Dmax+1e-5), 'HBR maximum operating load violated.');
+
+max_ramp_observed = max(abs(diff(d)));
+assert(max_ramp_observed <= Rmax+1e-5, 'HBR ramping constraint violated.');
+
+annual_H2_difference = H2_generated_kg - H2_consumed_kg;
+assert(abs(annual_H2_difference) < 1e-6*H2_generated_kg, ...
+    'Hydrogen generation and consumption do not balance over the 10 years.');
+
+tol_battery = 1e-6*max(battery_capacity_MWh, 1);
+battery_prop_error_MWh = max(abs(E_battery - M*SEC_aux_per_H2/1000));
+assert(battery_prop_error_MWh < tol_battery, ...
+    'Battery is not proportional to the hydrogen storage.');
+assert(min(E_battery) > -tol_battery, 'Battery energy became negative.');
+
+battery_cycle_error_MWh = E_battery(end) - E_start;
+assert(abs(battery_cycle_error_MWh) < tol_battery, ...
+    'Battery end state differs from its start state.');
+
+total_surplus_MWh = sum(g_P - d_P)*dt;
+curtailment_error_MWh = sum(P_curtailed)*dt - total_surplus_MWh;
+assert(abs(curtailment_error_MWh) < 1e-6*sum(g_P)*dt, ...
+    'Curtailment does not match the auxiliary electricity surplus.');
+
+max_power_error = max(abs(P_RES-P_EL-g_P));
+
+%% 9. YEARLY SUMMARY
+
+yr_tab = zeros(n_years, 9);
+for i = 1:n_years
+    k = (year_col == years_sim(i));
+    yr_tab(i,:) = [years_sim(i), ...
+        sum(P_RES(k))*dt/1000, ...            % renewable energy, GWh
+        sum(g(k))*dt/1e6, ...                 % H2 produced, kt
+        sum(d(k))*dt/1e6, ...                 % H2 used by HBR, kt
+        sum(NH3_rate(k))*dt/1e6, ...          % NH3, kt
+        M(mod(find(k,1,'first')-2,N)+1)/1000, ... % H2 in storage at start of year, t
+        ...                                   % (= end of the preceding hour; for 2014 the cyclic M_0 = M_N)
+        max(M(k))/1000, ...                   % highest H2 in storage, t
+        M(find(k,1,'last'))/1000, ...         % H2 in storage at end of year, t
+        sum(P_curtailed(k))*dt/1000];         % curtailed, GWh
+end
+yearly = array2table(yr_tab, 'VariableNames', {'Year','RES_GWh','H2_produced_kt', ...
+    'H2_used_kt','NH3_kt','H2_storage_start_t','H2_storage_max_t','H2_storage_end_t', ...
+    'Curtailed_GWh'});
+
+%% 10. DISPLAY RESULTS
+
+fprintf('\n');
+fprintf('=============================================\n');
+fprintf(' CASE 2 - TULLY 2014-2023 - NEW SITE - BAT\n');
+fprintf('=============================================\n');
+
+fprintf('Renewable energy, 10 years     = %.3f GWh (%.3f GWh/yr)\n', E_RES_GWh, E_RES_GWh/n_years);
+fprintf('Electrolyzer energy, 10 years  = %.3f GWh\n', E_EL_GWh);
+fprintf('Hydrogen generation, 10 years  = %.3f kt\n', H2_generated_kg/1e6);
+fprintf('HBR minimum demand             = %.3f kg H2/h\n', Dmin);
+fprintf('HBR maximum demand             = %.3f kg H2/h\n', Dmax);
+fprintf('HBR hourly ramp limit          = %.3f kg H2/h\n', Rmax);
+fprintf('Minimum hydrogen storage       = %.3f tonnes\n', H2_storage_tonnes);
+fprintf('Storage is full in             = %s\n', char(t_stamp(k_max)));
+fprintf('Ammonia, 10 years              = %.3f kt (%.3f kt/yr)\n', ...
+    NH3_total_tonnes/1000, NH3_total_tonnes/1000/n_years);
+fprintf('Nitrogen, 10 years             = %.3f kt\n', N2_total_tonnes/1000);
+fprintf('ASU + HBR energy per kg H2     = %.5f kWh/kg\n', SEC_aux_per_H2);
+fprintf('Battery capacity (max state)   = %.3f MWh\n', battery_capacity_MWh);
+fprintf('Battery max discharge power    = %.3f MW\n', battery_max_discharge_MW);
+fprintf('Battery start / end of horizon = %.3f / %.3f MWh (difference %.3e)\n', ...
+    E_start, E_battery(end), battery_cycle_error_MWh);
+fprintf('Curtailed energy, 10 years     = %.3f GWh (%.2f %% of the 6.7 %% share)\n', ...
+    curtailed_GWh, 100*curtailed_GWh/(sum(g_P)*dt/1000));
+fprintf('Maximum mass residual          = %.3e kg\n', max_mass_error);
+fprintf('Maximum power residual         = %.3e MW\n', max_power_error);
+fprintf('Maximum observed HBR ramp      = %.3f kg/h\n', max_ramp_observed);
+fprintf('Solver status: %s\n', output.message);
+
+fprintf('\nYearly summary:\n');
+disp(yearly);
+
+%% 11. PLOTS
+
+figure('Name','Case 2 - Tully 2014-2023 BAT - New Site', 'Color','w');
+
+subplot(3,1,1);
+plot(t_stamp, P_RES, 'b');
+ylabel('RE power (MW)');
+title('Case 2 - 2014-2023: Tully BAT model, new site (one 10-year optimization)');
+grid on;
+
+subplot(3,1,2);
+plot(t_stamp, M/1000, 'b');
+hold on;
+yline(H2_storage_tonnes, 'r:');
+ylabel('H_2 stored (t)');
+grid on;
+
+subplot(3,1,3);
+plot(t_stamp, E_battery, 'Color',[0.5 0.2 0.7]);
+ylabel('Battery (MWh)');
+xlabel('Time');
+grid on;
+
+figure('Name','Case 2 - yearly results', 'Color','w');
+subplot(1,2,1);
+bar(years_sim, yearly.H2_storage_max_t);
+hold on;
+yline(H2_storage_tonnes, 'r:');
+ylabel('Highest H_2 in storage (t)');
+title('Hydrogen storage per year');
+grid on;
+subplot(1,2,2);
+bar(years_sim, yearly.NH3_kt);
+ylabel('NH_3 (kt)');
+title('Ammonia per year');
+grid on;
+
+%% FIGURE X.8 - H2 STORED, 2014-2023 (for the report)
+figure('Color','w');
+set(gcf,'Position',[100 100 760 300]);
+plot(t_stamp, M/1000, 'b'); hold on;
+plot(t_stamp(k_max), M(k_max)/1000, 'ro', 'MarkerFaceColor','r');
+text(t_stamp(k_max), M(k_max)/1000, ...
+    sprintf('  %.0f t (%s)', M(k_max)/1000, char(t_stamp(k_max),'dd MMM yyyy')), ...
+    'VerticalAlignment','top');
+xlabel('Year');
+ylabel('H_2 stored (t)');
+ylim([0 1100]);
+grid on;
+
+%% 12. EXPORT RESULTS
+
+hour_index = (1:N)';
+hourly_results = table( ...
+    hour_index, data(:,1), data(:,2), data(:,3), hour_of_day, ...
+    P_wind, P_solar, P_RES, P_EL, g_P, ...
+    g, d, M/1000, NH3_rate, N2_rate, ...
+    P_HBR_MW, P_ASU_MW, E_battery, P_curtailed, ...
+    'VariableNames',{ ...
+    'Hour','Year','Month','Day','Hour_LST', ...
+    'Wind_MW','Solar_MW','RES_MW','Electrolyzer_MW','Power_feedstock_MW', ...
+    'H2_generation_kg_h','H2_demand_kg_h','H2_storage_tonnes','NH3_kg_h','N2_kg_h', ...
+    'HBR_MW','ASU_MW','Battery_MWh','Curtailed_MW'});
+
+writetable(hourly_results, 'case2_tully_2014_2023_hourly.csv');
+writetable(yearly, 'case2_tully_2014_2023_yearly.csv');
+
+fprintf('\nHourly and yearly results exported successfully.\n');
+fprintf('Simulation completed.\n');
