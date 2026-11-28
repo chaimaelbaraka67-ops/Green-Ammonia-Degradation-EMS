@@ -1,0 +1,505 @@
+%% ================================================================
+%  CASE 3 - FIXED PRIORITY ALLOCATION: ASU + HBR FIRST, BATTERY SECOND,
+%           ELECTROLYZER THIRD
+%  New-site application | 2014-2023 (87,600 h) | BAT flexibility
+%
+%  Renewable input: total_res_power.xlsx (sheet 'Total power')
+%  Time step: 1 hour
+%
+%  ONE CHANGE compared with Case 2: the electricity allocation rule.
+%   Case 2: fixed split every hour, 93.3 % electrolyzer / 6.7 % ASU + HBR,
+%           battery proportional to the hydrogen storage.
+%   Case 3: fixed priority order every hour:
+%     1. ASU + HBR receive their actual electricity demand  P_aux = e_aux d / 1000
+%     2. Battery is recharged with the remaining power, as soon as possible
+%     3. Electrolyzer receives the rest (up to 933 MW)
+%     If the renewable power is below P_aux: electrolyzer off, renewables go to
+%     the ASU + HBR and the battery supplies the shortfall.
+%
+%  Everything else is as in Case 2: 10-year horizon, HBR sizing (same Dmin, Dmax,
+%  Rmax), 55 kWh/kg H2, Fig. 3 mass fractions, BAT flexibility, storage
+%  optimization (Eq. 10), ramp limit inside the horizon, cyclic storage.
+%
+%  Why an iteration: the hydrogen production depends on the reactor schedule
+%  (more power for the ASU + HBR means less for the electrolyzer), and the
+%  reactor schedule depends on the hydrogen production. The two are solved in
+%  rounds until they agree:
+%     a. apply the priority rule to the reactor schedule d -> hydrogen production g
+%     b. solve Eq. 10 exactly as in Tully for g -> new reactor schedule d
+%  The rounds stop when hydrogen made = hydrogen used over the 10 years (within
+%  tol_H2_kg). A closing step applies the rule once more to the final schedule and
+%  computes the hydrogen storage directly from the mass balance, so the reported
+%  results follow the priority rule exactly.
+%
+%  IMPLEMENTATION ASSUMPTIONS:
+%   B1. Priority order: ASU + HBR, then battery recharge, then electrolyzer.
+%   B2. The battery supplies only the ASU + HBR; it is recharged as soon as power is
+%       left after the ASU + HBR; ideal (no losses, no power limit); cyclic over the
+%       horizon (the decade is run twice); capacity = largest shortfall to be covered.
+%   B3. HBR sizing (Eq. 6 and corrected Eq. 7) identical to Case 2.
+%   B4. Rounds stop when the hydrogen imbalance over 10 years is below tol_H2_kg;
+%       the script stops with an error if this is not reached, or if the battery
+%       is not cyclic. The result follows the priority rule exactly; it is the
+%       storage needed for this operating rule, not a proven global minimum of the
+%       coupled problem.
+%   A3, A4, A5, A7 as in Case 2.
+%
+%  NOTE: the strict order "battery charged only with power above the 933 MW
+%  electrolyzer rating" is infeasible at this site: the electrolyzer never
+%  reaches 933 MW, so the battery would never be charged.
+%% ================================================================
+
+clear;
+clc;
+close all;
+
+%% 1. PARAMETERS
+
+years_sim = 2014:2023;
+n_years = numel(years_sim);
+dt = 1;                    % hours
+
+P_EL_rated = 933;          % MW                                [Tully Table 2]
+fraction_EL_case2 = 0.933; % used ONLY to size the HBR exactly as in Case 2 (B3)
+
+SEC_H2 = 55;               % kWh/kg H2                         [Sec. 3.1]
+kH2 = 1000/SEC_H2;         % kg H2 per MWh
+
+H2_mass_fraction = 0.18;   % kg H2 per kg NH3                  [Fig. 3]
+N2_mass_fraction = 0.82;   % kg N2 per kg NH3
+NH3_per_H2 = 1/H2_mass_fraction;                   % 5.56 kg NH3 per kg H2
+N2_per_H2  = N2_mass_fraction/H2_mass_fraction;    % 4.56 kg N2 per kg H2
+
+SEC_HBR = 0.6;             % kWh/kg NH3                        [Sec. 3.2]
+SEC_ASU = 0.119;           % kWh/kg N2
+SEC_aux_per_H2 = NH3_per_H2*SEC_HBR + N2_per_H2*SEC_ASU;     % = 3.87544 kWh/kg H2
+
+fT = 0.40;                 % Turndown flexibility              [Table 3]
+fR = 0.20;                 % Ramping flexibility
+
+max_iter = 10;             % maximum number of rounds (B4)
+tol_H2_kg = 10;            % kg, stop when hydrogen made = hydrogen used over 10 years within this
+
+%% 2. IMPORT RENEWABLE ELECTRICITY
+
+filename = 'total_res_power.xlsx';
+assert(isfile(filename), ...
+    'Excel file not found. Put it in the MATLAB current folder.');
+
+data = readmatrix(filename, 'Sheet', 'Total power');
+assert(size(data,2) >= 7, ...
+    'The Total power sheet must contain at least 7 columns.');
+
+valid = all(isfinite(data(:,1:7)), 2);
+data = data(valid,:);
+data = data(ismember(data(:,1), years_sim),:);
+
+N = 8760*n_years;
+assert(size(data,1) == N, ...
+    'Expected exactly 8760 hourly records for each of the 10 years.');
+
+year_col = data(:,1);
+for y = years_sim
+    assert(nnz(year_col == y) == 8760, ...
+        'Year %d must contain exactly 8760 hourly records.', y);
+end
+
+P_wind  = data(:,5);
+P_solar = data(:,6);
+P_RES   = data(:,7);
+hour_of_day = data(:,4);
+
+assert(all(hour_of_day >= 0 & hour_of_day <= 23), 'Invalid hour column.');
+
+t_stamp = datetime(data(:,1), data(:,2), data(:,3)) + hours(hour_of_day);
+assert(t_stamp(1) == datetime(years_sim(1),1,1,0,0,0), ...
+    'The horizon must start at 1 January 2014, hour 0.');
+assert(t_stamp(end) == datetime(years_sim(end),12,31,23,0,0), ...
+    'The horizon must end at 31 December 2023, hour 23.');
+step = diff(t_stamp);
+leap_jump = (step == hours(25)) & (month(t_stamp(2:end)) == 3) & ...
+            (day(t_stamp(2:end)) == 1) & (hour(t_stamp(2:end)) == 0);
+assert(all(step == hours(1) | leap_jump), ...
+    'Hours are missing, repeated or out of order.');
+assert(nnz(leap_jump) == nnz(mod(years_sim,4) == 0), ...
+    'Unexpected number of skipped leap days.');
+
+assert(max(abs(P_RES - P_wind - P_solar)) < 1e-5, ...
+    'Wind + solar does not match total renewable power.');
+assert(all(P_RES >= -1e-8), 'Negative renewable power detected.');
+
+fprintf('\nRenewable data imported: %d-%d, %d hours.\n', years_sim(1), years_sim(end), N);
+
+%% 3. HBR SIZING - IDENTICAL TO CASE 2 (B3)
+
+g_case2 = fraction_EL_case2*P_RES*kH2;   % Case 2 hydrogen profile
+mu = mean(g_case2);
+gmax = max(g_case2);
+
+Dmax = mu / (1 + (mu/gmax - 1)*fT);      % kg H2/h, Eq. (6)
+Dmin = (1-fT)*Dmax;                      % corrected Eq. (7)
+Rmax = fR*Dmax;                          % kg H2/h per hour
+
+fprintf('HBR range %.3f to %.3f kg H2/h, ramp %.3f kg H2/h per hour\n', Dmin, Dmax, Rmax);
+
+%% 4. SOLVE: PRIORITY RULE <-> STORAGE LP, UNTIL THEY AGREE
+
+options = optimoptions('linprog', ...
+    'Display','none', ...
+    'ConstraintTolerance',1e-7, ...
+    'OptimalityTolerance',1e-7);
+
+% Start: Eq. 10 with the Case 2 hydrogen profile
+fprintf('\nRound 0: Eq. 10 with the Case 2 hydrogen profile...\n');
+[d, ~, S_prev] = lp_storage(g_case2, Dmin, Dmax, Rmax, options);
+tol_S_kg = 1;              % kg, stop only when the storage size has also stopped changing
+
+% Repeat: priority rule -> hydrogen production -> Eq. 10 -> new reactor schedule.
+% Each round the hydrogen imbalance shrinks about 14 times (factor e_aux/55),
+% because only the small ASU + HBR share depends on the schedule.
+converged = false;
+for it = 1:max_iter
+    d_previous = d;
+    P_EL_it = priority_rule(P_RES, d, SEC_aux_per_H2, P_EL_rated);   % priority rule
+    g_it = kH2*P_EL_it;                                              % hydrogen production
+    [d, ~, S_it] = lp_storage(g_it, Dmin, Dmax, Rmax, options);      % Eq. 10, exactly as Tully
+    P_EL_chk = priority_rule(P_RES, d, SEC_aux_per_H2, P_EL_rated);  % production with the new schedule
+    imbalance_it = sum(kH2*P_EL_chk - d)*dt;                          % kg over 10 years
+    storage_change = abs(S_it - S_prev);                             % kg
+    schedule_change = max(abs(d - d_previous));                      % kg/h, for information only:
+    % Eq. 10 has many equally good reactor schedules, so the hour-by-hour
+    % schedule can differ between rounds even when the storage is the same.
+    fprintf('Round %d: H2 storage %.3f t (change %.3f kg), hydrogen imbalance %.3f kg, max schedule change %.1f kg/h\n', ...
+        it, S_it/1000, storage_change, imbalance_it, schedule_change);
+    S_prev = S_it;
+    if abs(imbalance_it) < tol_H2_kg && storage_change < tol_S_kg
+        converged = true;
+        break;
+    end
+end
+
+% Do not continue if hydrogen made and used do not agree
+assert(converged, ...
+    'Rounds did not converge in %d rounds: results not valid.', max_iter);
+
+% Diagnostic only (not a stopping condition): Eq. 10 can have several equally
+% good hourly schedules, so the schedule may differ between rounds
+if converged && schedule_change >= 10
+    fprintf(['NOTE: The hourly HBR schedule still changes between rounds (%.1f kg/h).\n' ...
+             'The hydrogen balance and tank-size convergence criteria are satisfied.\n' ...
+             'Multiple schedules may have similar optimal storage capacities.\n' ...
+             'Final operating feasibility is checked separately.\n'], schedule_change);
+end
+
+%% 5. CLOSING STEP: EXACT PRIORITY RULE ON THE FINAL SCHEDULE
+
+[P_EL, P_aux, P_charge, P_discharge, E, C_B, E_start, refilled_pass1] = ...
+    priority_rule(P_RES, d, SEC_aux_per_H2, P_EL_rated);
+
+g = kH2*P_EL;                            % hydrogen produced, kg/h
+
+% Hydrogen storage directly from the mass balance M_t = M_t-1 + (g_t - d_t) dt
+cs = cumsum((g - d)*dt);
+M_start = -min([0; cs]);                 % initial level, so that no level (start included) is negative
+M = M_start + cs;                        % level at the end of each hour
+S = max([M_start; M]);                   % storage capacity
+
+H2_imbalance_kg = sum(g - d)*dt;         % should be ~0 (cyclic storage)
+
+P_batt = P_charge - P_discharge;         % MW, + charge, - discharge
+P_aux_from_RES = P_aux - P_discharge;    % ASU + HBR supplied directly by renewables
+P_curtailed = P_RES - P_EL - P_aux_from_RES - P_charge;
+
+NH3_rate = d*NH3_per_H2;
+N2_rate  = d*N2_per_H2;
+P_HBR_MW = NH3_rate*SEC_HBR/1000;
+P_ASU_MW = N2_rate*SEC_ASU/1000;
+
+off = P_RES < P_aux;                     % electrolyzer-off hours
+[~, k_max] = max(M);
+
+%% 6. VERIFICATION
+
+% Cyclic hydrogen storage: sum(g - d) dt = 0, checked with an ABSOLUTE tolerance
+assert(abs(H2_imbalance_kg) < tol_H2_kg, ...
+    'Hydrogen imbalance over 10 years is %.1f kg (limit %.0f kg): storage not cyclic.', ...
+    H2_imbalance_kg, tol_H2_kg);
+assert(all(d >= Dmin - 1e-5) && all(d <= Dmax + 1e-5), 'HBR load limits violated.');
+assert(max(abs(diff(d))) <= Rmax + 1e-5, 'HBR ramping constraint violated.');
+assert(all(M >= -1e-6), 'Negative hydrogen storage.');
+
+assert(all(P_EL >= -1e-9) && all(P_EL <= P_EL_rated + 1e-9), 'Electrolyzer power out of range.');
+assert(all(P_EL(off) == 0), 'Electrolyzer must be off when renewables cannot cover the ASU + HBR.');
+assert(max(abs(P_HBR_MW + P_ASU_MW - P_aux)) < 1e-9, 'ASU + HBR demand inconsistent.');
+assert(max(abs(P_curtailed)) < 1e-6, 'Electricity balance violated.');
+
+E_prev = [E_start; E(1:end-1)];
+assert(max(abs(E - E_prev - P_batt*dt)) < 1e-6, 'Battery energy balance violated.');
+assert(min(E) > -1e-6 && max(E) <= C_B + 1e-6, 'Battery outside [0, capacity].');
+assert(abs(E(end) - E_start) < 1e-6, 'Battery is not cyclic.');
+assert(all(P_charge .* P_discharge < 1e-8), ...
+    'Battery charging and discharging simultaneously.');
+% Cyclic battery: charging energy equals discharging energy over the horizon
+assert(abs(sum(P_charge) - sum(P_discharge))*dt < 1e-6*max(1, sum(P_discharge)*dt), ...
+    'Battery charging and discharging energy differ: battery not cyclic.');
+% Two passes are enough only if the battery is fully refilled at least once in
+% the first pass (then the starting state is forgotten)
+assert(refilled_pass1, ...
+    'Battery never fully refilled in the first pass: cyclic state not guaranteed.');
+assert(all(P_charge(off) == 0) && all(P_discharge(~off) == 0), ...
+    'Battery charged and discharged in the wrong hours.');
+
+%% 6b. FINAL OPTIMALITY CHECK FOR THE FINAL HYDROGEN PROFILE
+% Solve Eq. 10 once more with the final hydrogen production g (the operating
+% schedule above is NOT changed). The gap shows how close the priority-dispatch
+% tank is to the minimum tank for this final hydrogen profile. It does not prove
+% global optimality of the coupled Case 3 problem.
+[~, ~, S_opt_final] = lp_storage(g, Dmin, Dmax, Rmax, options);
+tank_gap_t = (S - S_opt_final)/1000;
+
+%% 7. YEARLY SUMMARY
+
+yr_tab = zeros(n_years, 10);
+for i = 1:n_years
+    k = (year_col == years_sim(i));
+    k_first = find(k,1,'first');
+    yr_tab(i,:) = [years_sim(i), ...
+        sum(P_RES(k))*dt/1000, ...                % renewable energy, GWh
+        sum(P_EL(k))*dt/1000, ...                 % electrolyzer energy, GWh
+        sum(g(k))*dt/1e6, ...                     % H2 produced, kt
+        sum(NH3_rate(k))*dt/1e6, ...              % NH3, kt
+        M(mod(k_first-2,N)+1)/1000, ...           % H2 in storage at start of year, t
+        max(M(k))/1000, ...                       % highest H2 in storage, t
+        M(find(k,1,'last'))/1000, ...             % H2 in storage at end of year, t
+        sum(P_discharge(k))*dt/1000, ...          % battery energy delivered, GWh
+        nnz(off & k)];                            % electrolyzer-off hours
+end
+yearly = array2table(yr_tab, 'VariableNames', {'Year','RES_GWh','EL_GWh','H2_produced_kt', ...
+    'NH3_kt','H2_storage_start_t','H2_storage_max_t','H2_storage_end_t', ...
+    'Battery_delivered_GWh','Electrolyzer_off_hours'});
+
+%% 7b. POWER SPLIT PER YEAR: CASE 3 (VARIABLE) vs CASE 2 (FIXED 93.3 / 6.7 %)
+%
+% Yearly shares of the renewable energy, and the hourly electrolyzer share
+% P_EL,t / P_RES,t (hours with P_RES > 0). Case 2 gives 93.3 % every hour;
+% its curtailment is g_P - e_aux g/1000 with g = 0.933 P_RES kH2, which does
+% not depend on the reactor schedule, so it can be computed here.
+
+P_curtailed_case2 = 0.067*P_RES - SEC_aux_per_H2*g_case2/1000;   % MW
+
+has_power = P_RES > 0;
+share_EL_hourly = nan(N,1);
+share_EL_hourly(has_power) = P_EL(has_power)./P_RES(has_power);
+
+split_tab = zeros(n_years, 12);
+for i = 1:n_years
+    k = (year_col == years_sim(i));
+    E_RES_y = sum(P_RES(k))*dt;
+    s_y = share_EL_hourly(k & has_power);
+    split_tab(i,:) = [years_sim(i), E_RES_y/1000, ...
+        100*sum(P_EL(k))*dt/E_RES_y, ...              % to electrolyzer, %
+        100*sum(P_aux_from_RES(k))*dt/E_RES_y, ...    % to ASU + HBR directly, %
+        100*sum(P_charge(k))*dt/E_RES_y, ...          % to battery recharge, %
+        100*sum(P_aux(k))*dt/E_RES_y, ...             % ASU + HBR total use, %
+        sum(P_discharge(k))*dt/1000, ...              % battery delivered, GWh
+        sum(P_curtailed_case2(k))*dt/1000, ...        % Case 2 curtailed, GWh
+        100*min(s_y), ...                             % hourly electrolyzer share: min, %
+        100*percentile_simple(s_y, 5), ...            % 5th percentile, %
+        100*percentile_simple(s_y, 50), ...           % median, %
+        100*max(s_y)];                                % max, %
+end
+split_yearly = array2table(split_tab, 'VariableNames', {'Year','RES_GWh', ...
+    'EL_share_pct','ASU_HBR_from_RES_pct','Battery_charge_pct','ASU_HBR_total_pct', ...
+    'Battery_delivered_GWh','Case2_curtailed_GWh', ...
+    'EL_hourly_min_pct','EL_hourly_p5_pct','EL_hourly_median_pct','EL_hourly_max_pct'});
+
+%% 8. DISPLAY RESULTS
+
+fprintf('\n=============================================\n');
+fprintf(' CASE 3 - FIXED PRIORITY - 2014-2023 - BAT\n');
+fprintf('=============================================\n');
+fprintf('Renewable energy, 10 years     = %.3f GWh\n', sum(P_RES)*dt/1000);
+fprintf('Electrolyzer energy, 10 years  = %.3f GWh\n', sum(P_EL)*dt/1000);
+fprintf('ASU + HBR energy, 10 years     = %.3f GWh\n', sum(P_aux)*dt/1000);
+fprintf('Hydrogen generation, 10 years  = %.3f kt\n', sum(g)*dt/1e6);
+fprintf('Required hydrogen storage      = %.3f tonnes (converged schedule, not a proven global minimum)\n', S/1000);
+fprintf('Storage is full in             = %s\n', char(t_stamp(k_max)));
+fprintf('Final priority-dispatch tank   = %.3f t\n', S/1000);
+fprintf('Minimum tank for final H2 profile = %.3f t\n', S_opt_final/1000);
+fprintf('Tank optimality gap            = %.3f t (%.3f %%)\n', tank_gap_t, 100*tank_gap_t/(S/1000));
+fprintf('H2 imbalance over 10 years     = %.3f kg\n', H2_imbalance_kg);
+fprintf('Battery capacity               = %.3f MWh\n', C_B);
+fprintf('Battery max discharge power    = %.3f MW\n', max(P_discharge));
+fprintf('Battery energy delivered       = %.3f GWh\n', sum(P_discharge)*dt/1000);
+fprintf('Ammonia, 10 years              = %.3f kt (%.3f kt/yr)\n', ...
+    sum(NH3_rate)*dt/1e6, sum(NH3_rate)*dt/1e6/n_years);
+fprintf('Curtailed energy               = %.3e GWh\n', sum(P_curtailed)*dt/1000);
+fprintf('Electrolyzer-off hours         = %d\n', nnz(off));
+
+fprintf('\nYearly summary:\n');
+disp(yearly);
+
+fprintf('\nPower split per year (Case 2 = 93.3 %% electrolyzer / 6.7 %% ASU + HBR every hour):\n');
+disp(split_yearly);
+fprintf('10 years: electrolyzer %.2f %%, ASU + HBR %.2f %% of the renewable energy\n', ...
+    100*sum(P_EL)/sum(P_RES), 100*sum(P_aux)/sum(P_RES));
+fprintf('Hours with electrolyzer share below / above 93.3 %%: %d / %d (of %d hours with power)\n', ...
+    nnz(share_EL_hourly < 0.933), nnz(share_EL_hourly > 0.933), nnz(has_power));
+fprintf('Curtailed: Case 2 %.3f GWh, Case 3 %.3e GWh\n', ...
+    sum(P_curtailed_case2)*dt/1000, sum(P_curtailed)*dt/1000);
+
+%% 9. PLOTS
+
+figure('Name','Case 3 - fixed priority 2014-2023', 'Color','w');
+subplot(3,1,1);
+plot(t_stamp, P_RES, 'b'); hold on;
+plot(t_stamp, P_EL, 'Color',[0.85 0.4 0.1]);
+ylabel('MW'); legend('Wind + PV','Electrolyzer');
+title('Case 3 - ASU + HBR first, battery second, electrolyzer third');
+grid on;
+subplot(3,1,2);
+plot(t_stamp, M/1000, 'b'); hold on; yline(S/1000, 'r:');
+ylabel('H_2 stored (t)'); grid on;
+subplot(3,1,3);
+plot(t_stamp, E, 'Color',[0.5 0.2 0.7]); hold on; yline(C_B, 'r:');
+ylabel('Battery (MWh)'); xlabel('Time'); grid on;
+
+figure('Name','Case 3 - power split vs Case 2', 'Color','w');
+subplot(1,2,1);
+histogram(100*share_EL_hourly(has_power), 0:1:100, 'FaceColor',[0.85 0.4 0.1]);
+hold on; xline(93.3, 'b--', 'Case 2: 93.3 %', 'LineWidth', 1.2);
+xlabel('Electrolyzer share of wind + PV in the hour (%)'); ylabel('Hours (10 years)');
+title('Hourly split: variable in Case 3, fixed in Case 2'); grid on;
+subplot(1,2,2);
+bar(years_sim, [split_yearly.EL_share_pct, 93.3*ones(n_years,1)]);
+ylim([90 95]); ylabel('Electrolyzer share of the year (%)');
+legend('Case 3 (priority)','Case 2 (fixed)', 'Location','south');
+title('Yearly split: almost the same'); grid on;
+%% FIGURE X.9 - HOURLY ELECTROLYZER SHARE (for the report)
+figure('Color','w');
+set(gcf,'Position',[100 100 600 380]);
+histogram(100*share_EL_hourly(has_power), 0:1:100, 'FaceColor',[0.85 0.4 0.1]);
+hold on;
+xline(93.3, 'b--', 'LineWidth', 1.2);
+xlabel('Electrolyzer share of wind + PV in the hour (%)');
+ylabel('Hours (10 years)');
+legend('Case 3 (priority rule)', 'Case 2 (fixed 93.3 %)', 'Location','northwest');
+grid on;
+
+%% FIGURE X.10 - BATTERY ENERGY (for the report)
+figure('Color','w');
+set(gcf,'Position',[100 100 760 300]);
+plot(t_stamp, E, 'Color',[0.5 0.2 0.7]); hold on;
+yline(C_B, 'r:', 'LineWidth', 1.2);
+xlabel('Year');
+ylabel('Battery energy (MWh)');
+legend('Battery energy', sprintf('Capacity (%.0f MWh)', C_B), 'Location','southeast');
+ylim([0 400]);
+grid on;
+
+%% 10. EXPORT RESULTS
+
+hourly_results = table( ...
+    (1:N)', data(:,1), data(:,2), data(:,3), hour_of_day, ...
+    P_wind, P_solar, P_RES, P_EL, P_aux, P_aux_from_RES, P_charge, P_discharge, E, ...
+    g, d, M/1000, NH3_rate, N2_rate, off, ...
+    'VariableNames',{'Hour','Year','Month','Day','Hour_LST', ...
+    'Wind_MW','Solar_MW','RES_MW','Electrolyzer_MW','ASU_HBR_demand_MW', ...
+    'ASU_HBR_from_RES_MW','Battery_charge_MW','Battery_discharge_MW','Battery_MWh', ...
+    'H2_generation_kg_h','H2_demand_kg_h','H2_storage_tonnes','NH3_kg_h','N2_kg_h', ...
+    'Electrolyzer_off'});
+
+writetable(hourly_results, 'case3_priority_2014_2023_hourly.csv');
+writetable(yearly, 'case3_priority_2014_2023_yearly.csv');
+writetable(split_yearly, 'case3_power_split_yearly.csv');
+
+fprintf('\nHourly and yearly results exported successfully.\n');
+fprintf('Simulation completed.\n');
+
+
+%% ================================================================
+%  LOCAL FUNCTIONS
+%% ================================================================
+
+function [P_EL, P_aux, P_charge, P_discharge, E, C_B, E_start, refilled_pass1] = ...
+         priority_rule(P_RES, d, e_aux, P_EL_rated)
+% Fixed priority every hour: ASU + HBR, then battery recharge, then electrolyzer.
+% The battery state is tracked as the shortfall still to be recharged (R);
+% the decade is run twice so that the battery is cyclic.
+N = numel(P_RES);
+P_aux = e_aux*d/1000;                    % MW
+P_EL = zeros(N,1);
+P_charge = zeros(N,1);
+P_discharge = zeros(N,1);
+R_end = zeros(N,1);
+R = 0;
+C_B = 0;
+R_start = 0;
+refilled_pass1 = false;                  % battery back to full after a shortfall in pass 1
+for pass = 1:2
+    if pass == 2
+        R_start = R;
+    end
+    for t = 1:N
+        R_before = R;
+        surplus = P_RES(t) - P_aux(t);
+        if surplus < 0                   % renewables cannot cover the ASU + HBR
+            P_discharge(t) = -surplus;
+            P_charge(t) = 0;
+            P_EL(t) = 0;
+            R = R - surplus;
+        else                             % ASU + HBR covered; recharge first, then electrolyzer
+            recharge = min(R, surplus);
+            P_charge(t) = recharge;
+            P_discharge(t) = 0;
+            P_EL(t) = min(P_EL_rated, surplus - recharge);
+            R = R - recharge;
+        end
+        C_B = max(C_B, R);
+        R_end(t) = R;
+        if pass == 1 && R_before > 0 && R == 0
+            refilled_pass1 = true;
+        end
+    end
+end
+E = C_B - R_end;                         % battery energy at end of each hour, MWh
+E_start = C_B - R_start;                 % battery energy at the start of the horizon
+end
+
+
+function v = percentile_simple(x, p)
+% p-th percentile without the Statistics Toolbox (nearest rank)
+x = sort(x(~isnan(x)));
+if isempty(x)
+    v = NaN;
+    return;
+end
+v = x(max(1, ceil(p/100*numel(x))));
+end
+
+
+function [d, M, S] = lp_storage(g, Dmin, Dmax, Rmax, options)
+% Tully Eq. 10 for a given hydrogen production g, exactly as in the paper:
+% minimize storage S; M_t = M_t-1 + g_t - d_t; 0 <= M_t <= S; Dmin <= d_t <= Dmax;
+% |d_t - d_t-1| <= Rmax (t = 2..N); M_0 = M_N.
+N = numel(g);
+t = (1:N)';
+prev = [N; (1:N-1)'];
+nv = 2*N + 1;                            % x = [d; M; S]
+
+Aeq = sparse([t; t; t], [t; N+t; N+prev], [ones(N,1); ones(N,1); -ones(N,1)], N, nv);
+A_st = sparse([t; t], [N+t; nv*ones(N,1)], [ones(N,1); -ones(N,1)], N, nv);
+r = (1:N-1)';
+A_r = sparse([r; r], [r+1; r], [ones(N-1,1); -ones(N-1,1)], N-1, nv);
+A = [A_st; A_r; -A_r];
+b = [zeros(N,1); Rmax*ones(2*(N-1),1)];
+lb = [Dmin*ones(N,1); zeros(N+1,1)];
+ub = [Dmax*ones(N,1); inf(N+1,1)];
+f = [zeros(2*N,1); 1];
+
+[x,~,flag] = linprog(f, A, b, Aeq, g, lb, ub, options);
+assert(flag == 1, 'Storage LP did not reach a confirmed optimum.');
+d = x(1:N);
+M = x(N+1:2*N);
+S = x(nv);
+end
