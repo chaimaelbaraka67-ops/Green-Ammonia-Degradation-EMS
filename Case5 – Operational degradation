@@ -1,0 +1,742 @@
+%% ================================================================
+%  CASE 5 - DEGRADATION OF THE PEM ELECTROLYZER (SCHOFIELD EQ. 28)
+%  New-site application | 2014-2023 (87,600 h) | BAT flexibility
+%
+%  Renewable input: total_res_power.xlsx (sheet 'Total power')
+%  Time step: 1 hour
+%
+%  Case 5 = Case 4 + a DEGRADATION CALCULATION.
+%   The plant runs exactly as in Case 4 (same power, hydrogen, tank, reactor,
+%   battery). The Case 4 electrolyzer power is applied each hour to the ageing stack;
+%   from its actual current density we calculate how much the stack ages:
+%      dV_deg/dt = 30 uV/h             if j <= 1 A/cm2     (Schofield Eq. 28)
+%                = 30 j^2 uV/h         if j >  1 A/cm2
+%      V_deg,t   = V_deg,t-1 + 1e-6 r_deg(j_t) dt          (only while the electrolyzer is on)
+%   Replacement: about 1 V of degradation is allowed (Schofield p. 18). When V_deg
+%   passes 1 V during a year, the stack runs to the end of that year and is then
+%   replaced (V_deg back to 0).
+%   The ageing is an OUTPUT: it is not fed back into the hydrogen production.
+%
+%  Case 4 description (unchanged operation):
+%   energy per kg from the Schofield et al. cell voltage, which depends
+%   on the load (current density j):
+%              e(j) = 26.59 V_cell(j) + e_aux        [kWh/kg H2]
+%   The electrolyzer is ONE box: all 47 x 9,989 cells run at the same j.
+%   Priority split (ASU + HBR first, battery refill second, electrolyzer third),
+%   minimum load, Eq. 10 in rounds, simple battery, as in Cases 3 and 4.
+%
+%  Schofield model (Capstone document, Paper 2):
+%   V_cell = V_oc + V_act + V_ohm
+%   V_oc   = V_rev(T) + RT/2F ln( (P_H2/P0) sqrt(P_O2/P0) ),  V_rev = (dH - T dS)/2F
+%   V_act  = RT/(a_an F) asinh(j/2 i0_an) + RT/(a_cat F) asinh(j/2 i0_cat)
+%   V_ohm  = delta/sigma j,  sigma = (0.00514 lam - 0.00326) exp(1268 (1/303 - 1/T))
+%   i0     = gamma i0_ref exp(-Ea/R (1/T - 1/Tref)),  gamma = phi m 6/(rho d)
+%   H2 per cell (Faraday): m = A_cell j / (2F) M_H2 3600            [kg/h]
+%   Power of the box: P = N_mod N_cell (A_cell j V_cell + e_aux m 1000)   [W]
+%
+%  IMPLEMENTATION ASSUMPTIONS (new in Case 5):
+%   D1. Degradation only while the electrolyzer is on (Schofield's electrolyzer never
+%       switches off, so the paper gives no rate for 'off'; start/stop ageing is Case 6).
+%   D2. All cells age the same (one box). Replacement threshold 1 V, at the end of the
+%       year in which it is passed (Schofield p. 18).
+%   D3. One-way assessment: the ageing is calculated from the Case 4 electrolyzer power,
+%       applied each hour to the stack as it is at that moment (its actual, lower current
+%       sets the ageing rate). It is not fed back into the plant operation.
+%   D4. Performance indicator: every hour the same electrolyzer power is applied to the
+%       aged stack (V_cell = V_undeg + V_deg) to show the hydrogen and efficiency lost;
+%       below the aged stack's own minimum power it cannot run (0 hydrogen that hour).
+%       This is NOT a feasible degraded plant simulation: the HBR schedule, tank and
+%       battery still use the fresh-stack hydrogen, and the power the aged stack cannot
+%       use is reported but not reallocated to the battery or counted as curtailment.
+%  ASSUMPTIONS OF CASE 4:
+%   C1. One box: 47 modules x 9,989 cells x 450 cm2, all at the same j; 80 C;
+%       P_H2 = 30 bar, P_O2 = 1 bar. Cells per module from sizing at j = 2 A/cm2
+%       (rated module power 933/47 = 19.85 MW).
+%   C2. Anode exchange current density fitted to Schofield Fig. 3 (1 bar, 76 C)
+%       instead of Table S2 (5e-12 gives voltages 0.27 V too high); anode Ea
+%       fitted to the 0.08 V drop between 60 and 80 C at 1 A/cm2 (fzero);
+%       cathode Ea = 0.
+%   C3. Minimum load j = 0.1 A/cm2 (about 39 MW = 4.2 %), a new concept in Case 4.
+%       The electrolyzer runs when the hourly surplus after the ASU + HBR (actual
+%       hourly demand) is at least its minimum:  P_RES,t - P_aux,t >= P_min.
+%       The battery refill never pushes it below its minimum. Otherwise it is off:
+%       the leftover refills the battery and the rest is curtailed.
+%   C4. Because the efficiency is non-linear, Eq. 10 is solved in rounds as in
+%       Case 3, and among the schedules with the SAME minimum storage the one
+%       closest to the previous round is taken (the storage result is not changed;
+%       without this the rounds do not settle). The rounds stop only when the
+%       hydrogen balance (10 kg), the tank size (1 kg) and the hourly HBR schedule
+%       (10 kg/h) have all stopped changing.
+%   B1-B4 and A3-A7 as in Case 3.
+%% ================================================================
+
+clear;
+clc;
+close all;
+
+%% 1. PARAMETERS
+
+years_sim = 2014:2023;
+n_years = numel(years_sim);
+dt = 1;                    % hours
+
+% Plant                                                        [Tully Table 2]
+P_EL_nominal = 933;        % MW
+N_mod = 47;                % modules
+fraction_EL_case2 = 0.933; % used ONLY to size the HBR exactly as in Cases 2-3
+SEC_H2_tully = 55;         % kWh/kg H2, used ONLY for the HBR sizing and comparison
+
+% Ammonia                                                      [Tully Fig. 3, Sec. 3.2]
+H2_mass_fraction = 0.18;
+N2_mass_fraction = 0.82;
+NH3_per_H2 = 1/H2_mass_fraction;                   % 5.56 kg NH3 per kg H2
+N2_per_H2  = N2_mass_fraction/H2_mass_fraction;    % 4.56 kg N2 per kg H2
+SEC_HBR = 0.6;             % kWh/kg NH3
+SEC_ASU = 0.119;           % kWh/kg N2
+SEC_aux_per_H2 = NH3_per_H2*SEC_HBR + N2_per_H2*SEC_ASU;     % = 3.87544 kWh/kg H2
+
+fT = 0.40;                 % Turndown flexibility              [Table 3]
+fR = 0.20;                 % Ramping flexibility
+
+% Schofield PEM cell                                           [Capstone doc, Paper 2]
+c.F = 96485;  c.R = 8.314;  c.M_H2 = 2.016e-3;
+c.dH = 285830;  c.dS = 163.28;  c.Tref = 298.15;  c.P0 = 1;
+c.T = 353.15;              % 80 C operating temperature
+c.P_H2 = 30;  c.P_O2 = 1;  % bar
+c.alpha_an = 0.58;  c.alpha_cat = 1.28;
+c.i0ref_cat = 1e-3;  c.Ea_cat = 0;
+c.gam_an  = 0.75*0.9e-3*6/(11.66*2.9e-7);         % = 1198 (roughness, anode)
+c.gam_cat = 0.75*0.3e-3*6/(21.45*2.2e-7);         % = 286  (roughness, cathode)
+c.delta = 1.75e-2;  c.lam = 21;
+A_cell = 450;              % cm2
+j_min = 0.1;  j_rated = 2.0;   % A/cm2
+e_BoP = 5.1;               % kWh/kg H2
+eta_comp = 0.7;  gamma_c = 1.41;  T_in = 298.15;  P_in = 30;  P_out = 100;
+
+max_iter = 10;             % maximum number of rounds
+tol_H2_kg = 10;            % kg, hydrogen made = hydrogen used over 10 years within this
+tol_S_kg = 1;              % kg, storage size stable between rounds
+tol_d = 10;                % kg H2/h, hourly HBR schedule stable between rounds
+
+%% 2. CALIBRATION OF THE ANODE KINETICS (C2)
+
+% Schofield Fig. 3: 1 bar, 76 C
+jf = [0.10 0.25 0.50 1.00 1.50 2.00 2.50 3.00 3.50 4.00 4.50 4.90];
+Vf = [1.582 1.646 1.711 1.808 1.886 1.955 2.021 2.084 2.144 2.200 2.260 2.306];
+Tf = 273.15 + 76;
+cfit = c;  cfit.P_H2 = 1;  cfit.Ea_an = 0;
+fitcost = @(x) sum((cell_voltage(jf, Tf, setfield(cfit,'i0ref_an',10^x)) - Vf).^2);
+x_fit = fminsearch(fitcost, -7, optimset('TolX',1e-10,'TolFun',1e-14));
+i0_fit = 10^x_fit;                         % i0_ref with Ea = 0, i.e. the value at 76 C
+fit_err_mV = 1e3*max(abs(cell_voltage(jf, Tf, setfield(cfit,'i0ref_an',i0_fit)) - Vf));
+
+% Ea: 0.08 V drop between 60 and 80 C at 1 A/cm2, keeping the 76 C fit unchanged
+withEa = @(Ea) setfield(setfield(c,'Ea_an',Ea),'i0ref_an', i0_fit*exp(Ea/c.R*(1/Tf - 1/c.Tref)));
+gap = @(Ea) cell_voltage(1, 333.15, withEa(Ea)) - cell_voltage(1, 353.15, withEa(Ea)) - 0.08;
+Ea_an = fzero(gap, [0 3e5]);
+c = withEa(Ea_an);
+
+fprintf('Calibration: i0_ref,an = %.3e A/cm2 (at 25 C), Ea_an = %.1f kJ/mol, max error vs Fig. 3 = %.1f mV\n', ...
+    c.i0ref_an, Ea_an/1e3, fit_err_mV);
+
+%% 3. ELECTROLYZER SIZE AND EFFICIENCY CURVE (ONE BOX, C1)
+
+% Compressor work 30 -> 100 bar, single stage, isentropic efficiency 0.7
+w_comp = (1/eta_comp)*gamma_c/(gamma_c-1)*c.R*T_in/c.M_H2*((P_out/P_in)^((gamma_c-1)/gamma_c) - 1);
+e_comp = w_comp/3.6e6;                     % kWh/kg H2 (= 0.70)
+e_aux = e_BoP + e_comp;                    % kWh/kg H2 (= 5.80)
+
+m_cell = @(j) A_cell*j/(2*c.F)*c.M_H2*3600;                 % kg H2/h per cell (Faraday)
+P_mod_rated = P_EL_nominal/N_mod;                           % MW per module
+W_cell_rated = A_cell*j_rated*cell_voltage(j_rated, c.T, c) + e_aux*m_cell(j_rated)*1000;   % W per cell
+N_cell = floor(P_mod_rated*1e6/W_cell_rated);               % cells per module (= 9,989)
+
+j_grid = linspace(j_min, j_rated, 4001)';
+V_grid = cell_voltage(j_grid, c.T, c);
+G_box = N_mod*N_cell*m_cell(j_grid);                                      % kg H2/h
+P_box = N_mod*N_cell*(A_cell*j_grid.*V_grid + e_aux*m_cell(j_grid)*1000)/1e6;   % MW
+e_grid = 1000*P_box./G_box;                                                % kWh/kg H2
+
+P_min = P_box(1);                          % minimum electrolyzer power, MW
+P_EL_rated = P_box(end);                   % rated electrolyzer power, MW (933)
+
+fprintf('Electrolyzer: %d modules x %d cells; rated %.2f MW; minimum %.2f MW (%.1f %%)\n', ...
+    N_mod, N_cell, P_EL_rated, P_min, 100*P_min/P_EL_rated);
+fprintf('Energy per kg: %.2f kWh/kg at minimum, %.2f at rated; check 26.59 V + e_aux at rated: %.2f\n', ...
+    e_grid(1), e_grid(end), 2*c.F/c.M_H2/3.6e6*V_grid(end) + e_aux);
+
+%% 4. IMPORT RENEWABLE ELECTRICITY
+
+filename = 'total_res_power.xlsx';
+assert(isfile(filename), ...
+    'Excel file not found. Put it in the MATLAB current folder.');
+
+data = readmatrix(filename, 'Sheet', 'Total power');
+assert(size(data,2) >= 7, ...
+    'The Total power sheet must contain at least 7 columns.');
+
+valid = all(isfinite(data(:,1:7)), 2);
+data = data(valid,:);
+data = data(ismember(data(:,1), years_sim),:);
+
+N = 8760*n_years;
+assert(size(data,1) == N, ...
+    'Expected exactly 8760 hourly records for each of the 10 years.');
+
+year_col = data(:,1);
+for y = years_sim
+    assert(nnz(year_col == y) == 8760, ...
+        'Year %d must contain exactly 8760 hourly records.', y);
+end
+
+P_wind  = data(:,5);
+P_solar = data(:,6);
+P_RES   = data(:,7);
+hour_of_day = data(:,4);
+
+assert(all(hour_of_day >= 0 & hour_of_day <= 23), 'Invalid hour column.');
+
+t_stamp = datetime(data(:,1), data(:,2), data(:,3)) + hours(hour_of_day);
+assert(t_stamp(1) == datetime(years_sim(1),1,1,0,0,0), ...
+    'The horizon must start at 1 January 2014, hour 0.');
+assert(t_stamp(end) == datetime(years_sim(end),12,31,23,0,0), ...
+    'The horizon must end at 31 December 2023, hour 23.');
+step = diff(t_stamp);
+leap_jump = (step == hours(25)) & (month(t_stamp(2:end)) == 3) & ...
+            (day(t_stamp(2:end)) == 1) & (hour(t_stamp(2:end)) == 0);
+assert(all(step == hours(1) | leap_jump), ...
+    'Hours are missing, repeated or out of order.');
+assert(nnz(leap_jump) == nnz(mod(years_sim,4) == 0), ...
+    'Unexpected number of skipped leap days.');
+
+assert(max(abs(P_RES - P_wind - P_solar)) < 1e-5, ...
+    'Wind + solar does not match total renewable power.');
+assert(all(P_RES >= -1e-8), 'Negative renewable power detected.');
+
+fprintf('\nRenewable data imported: %d-%d, %d hours.\n', years_sim(1), years_sim(end), N);
+
+%% 5. HBR SIZING - IDENTICAL TO CASES 2 AND 3
+
+kH2_tully = 1000/SEC_H2_tully;
+g_case2 = fraction_EL_case2*P_RES*kH2_tully;
+mu = mean(g_case2);
+gmax = max(g_case2);
+
+Dmax = mu / (1 + (mu/gmax - 1)*fT);      % kg H2/h, Eq. (6)
+Dmin = (1-fT)*Dmax;                      % corrected Eq. (7)
+Rmax = fR*Dmax;                          % kg H2/h per hour
+
+
+fprintf('HBR range %.3f to %.3f kg H2/h, ramp %.3f kg H2/h per hour\n', Dmin, Dmax, Rmax);
+fprintf('Electrolyzer runs when wind + PV - ASU/HBR demand >= %.2f MW (its minimum)\n', P_min);
+
+%% 6. SOLVE: PRIORITY RULE <-> EQ. 10, UNTIL THEY AGREE
+
+options = optimoptions('linprog', ...
+    'Display','none', ...
+    'ConstraintTolerance',1e-7, ...
+    'OptimalityTolerance',1e-7);
+
+h2_of = @(PEL) h2_from_power(PEL, P_box, G_box, P_min);
+
+fprintf('\nRound 0: Eq. 10 with the Case 2 hydrogen profile...\n');
+[d, ~, S_prev] = lp_storage(g_case2, [], Dmin, Dmax, Rmax, options);
+
+converged = false;
+for it = 1:max_iter
+    d_previous = d;
+    P_EL_it = priority_rule(P_RES, d, SEC_aux_per_H2, P_EL_rated, P_min);
+    g_it = h2_of(P_EL_it);
+    [d, ~, S_it] = lp_storage(g_it, d_previous, Dmin, Dmax, Rmax, options);    % Eq. 10 (+ C4)
+    P_EL_chk = priority_rule(P_RES, d, SEC_aux_per_H2, P_EL_rated, P_min);
+    imbalance_it = sum(h2_of(P_EL_chk) - d)*dt;                    % kg over 10 years
+    storage_change = abs(S_it - S_prev);
+    schedule_change = max(abs(d - d_previous));
+    fprintf('Round %d: H2 storage %.3f t (change %.3f kg), hydrogen imbalance %.3f kg, max schedule change %.1f kg/h\n', ...
+        it, S_it/1000, storage_change, imbalance_it, schedule_change);
+    S_prev = S_it;
+    % Stop only when all three are stable: hydrogen balance, tank size and the
+    % hourly HBR schedule (the closest-schedule step makes the schedule settle)
+    if abs(imbalance_it) < tol_H2_kg && storage_change < tol_S_kg && schedule_change < tol_d
+        converged = true;
+        break;
+    end
+end
+
+assert(converged, ...
+    'Rounds did not converge in %d rounds: results not valid.', max_iter);
+fprintf('Converged after %d rounds: imbalance %.3f kg, tank change %.3f kg, schedule change %.3f kg/h\n', ...
+    it, imbalance_it, storage_change, schedule_change);
+
+%% 7. CLOSING STEP: PRIORITY RULE ON THE FINAL SCHEDULE
+
+[P_EL, P_aux, P_charge, P_discharge, P_curtailed, E, C_B, E_start, refilled_pass1] = ...
+    priority_rule(P_RES, d, SEC_aux_per_H2, P_EL_rated, P_min);
+
+g = h2_of(P_EL);                         % hydrogen produced, kg/h
+
+cs = cumsum((g - d)*dt);
+M_start = -min([0; cs]);
+M = M_start + cs;
+S = max([M_start; M]);
+
+H2_imbalance_kg = sum(g - d)*dt;
+
+P_batt = P_charge - P_discharge;
+P_aux_from_RES = P_aux - P_discharge;
+
+on = P_EL > 0;
+load_pct = 100*P_EL/P_EL_rated;
+e_kWh_kg = nan(N,1);
+e_kWh_kg(on) = 1000*P_EL(on)./g(on);     % energy per kg in each hour
+
+NH3_rate = d*NH3_per_H2;
+N2_rate  = d*N2_per_H2;
+P_HBR_MW = NH3_rate*SEC_HBR/1000;
+P_ASU_MW = N2_rate*SEC_ASU/1000;
+
+g_const55 = P_EL*1000/SEC_H2_tully;      % H2 the SAME power would give at 55 kWh/kg
+[~, k_max] = max(M);
+
+%% 8. VERIFICATION
+
+assert(abs(H2_imbalance_kg) < tol_H2_kg, ...
+    'Hydrogen imbalance over 10 years is %.1f kg (limit %.0f kg): storage not cyclic.', ...
+    H2_imbalance_kg, tol_H2_kg);
+assert(all(d >= Dmin - 1e-5) && all(d <= Dmax + 1e-5), 'HBR load limits violated.');
+assert(max(abs(diff(d))) <= Rmax + 1e-5, 'HBR ramping constraint violated.');
+assert(all(M >= -1e-6), 'Negative hydrogen storage.');
+
+assert(all(P_EL == 0 | (P_EL >= P_min - 1e-9 & P_EL <= P_EL_rated + 1e-9)), ...
+    'Electrolyzer power outside {0} U [minimum, rated].');
+surplus_h = P_RES - P_aux;               % hourly surplus after the ASU + HBR (actual demand)
+assert(all(P_EL(surplus_h < P_min - 1e-9) == 0), ...
+    'Electrolyzer must be off when the surplus is below its minimum load.');
+assert(all(P_EL(surplus_h >= P_min) >= P_min - 1e-9), ...
+    'Electrolyzer must run (at least at its minimum) when the surplus allows it.');
+assert(max(abs(P_HBR_MW + P_ASU_MW - P_aux)) < 1e-9, 'ASU + HBR demand inconsistent.');
+assert(all(P_curtailed >= -1e-9), 'Negative curtailment.');
+assert(max(abs(P_RES + P_discharge - P_aux - P_EL - P_charge - P_curtailed)) < 1e-6, ...
+    'Electricity balance violated.');
+assert(all(P_curtailed(on & P_EL < P_EL_rated - 1e-6) < 1e-6), ...
+    'Curtailment while the electrolyzer is running below rated power.');
+
+E_prev = [E_start; E(1:end-1)];
+assert(max(abs(E - E_prev - P_batt*dt)) < 1e-6, 'Battery energy balance violated.');
+assert(min(E) > -1e-6 && max(E) <= C_B + 1e-6, 'Battery outside [0, capacity].');
+assert(abs(E(end) - E_start) < 1e-6, 'Battery is not cyclic.');
+assert(all(P_charge .* P_discharge < 1e-8), 'Battery charging and discharging simultaneously.');
+assert(abs(sum(P_charge) - sum(P_discharge))*dt < 1e-6*max(1, sum(P_discharge)*dt), ...
+    'Battery charging and discharging energy differ: battery not cyclic.');
+assert(refilled_pass1, ...
+    'Battery never fully refilled in the first pass: cyclic state not guaranteed.');
+
+assert(all(e_kWh_kg(on) >= e_grid(1) - 1e-6 & e_kWh_kg(on) <= e_grid(end) + 1e-6), ...
+    'Energy per kg outside the efficiency curve.');
+
+%% 9. FINAL OPTIMALITY CHECK FOR THE FINAL HYDROGEN PROFILE
+
+[~, ~, S_opt_final] = lp_storage(g, [], Dmin, Dmax, Rmax, options);
+tank_gap_t = (S - S_opt_final)/1000;
+
+%% 9b. DEGRADATION AND PERFORMANCE OF THE AGEING STACK (SCHOFIELD EQ. 28)
+% The plant operation is the Case 4 operation (same electrolyzer power P_EL each hour).
+% Each hour this power is applied to the stack as it is at that moment:
+%   V_cell = V_undeg(j) + V_deg   ->   P(j, V_deg) = P_box(j) + B_box(j) V_deg
+% so the stack runs at the current j_aged that this power gives (lower than when new).
+% The stack ages according to that actual current (Eq. 28):
+%   r_deg = 30 uV/h (j <= 1),  30 j^2 uV/h (j > 1),   V_deg,t = V_deg,t-1 + 1e-6 r_deg dt
+% If the power is below the aged stack's own minimum (j = 0.1 A/cm2), it cannot run in
+% that hour (no hydrogen, no ageing). Replacement at 1 V, at the end of that year.
+% One-way assessment: the hydrogen of the ageing stack is not fed back into the plant.
+
+V_deg_max = 1.0;                         % V, replacement threshold (Schofield p. 18)
+B_box = N_mod*N_cell*A_cell*j_grid/1e6;  % extra MW per volt of degradation
+
+j_h = zeros(N,1);                        % current density of a NEW stack at this power (reference)
+j_h(on) = interp1(P_box, j_grid, min(max(P_EL(on), P_box(1)), P_box(end)), 'linear');
+
+j_aged = zeros(N,1);                     % actual current density of the ageing stack, A/cm2
+g_aged = zeros(N,1);                     % hydrogen of the ageing stack, kg/h
+r_deg = zeros(N,1);                      % degradation rate, uV/h
+below_aged_min = false(N,1);             % power below the aged stack's minimum
+V_deg = zeros(N,1);                      % degradation voltage at the end of each hour, V
+V_start = zeros(N,1);                    % degradation voltage at the start of each hour, V
+V_now = 0;
+replacement_due = false;
+replacement_years = [];
+for t = 1:N
+    if t > 1 && year_col(t) ~= year_col(t-1) && replacement_due
+        replacement_years(end+1) = year_col(t-1); %#ok<AGROW>
+        V_now = 0;                       % new stack from 1 January
+        replacement_due = false;
+    end
+    V_start(t) = V_now;
+    if on(t)
+        P_curve = P_box + B_box*V_now;   % power curve of the stack as it is now
+        if P_EL(t) < P_curve(1)
+            below_aged_min(t) = true;    % cannot run: no hydrogen, no ageing
+        else
+            % the aged rated power (j = 2) rises with V_deg, so it is never exceeded here
+            % (P_EL <= 933 MW < P_curve(end)); checked so that no power is silently capped
+            assert(P_EL(t) <= P_curve(end) + 1e-9, 'Power above the aged rated power at hour %d.', t);
+            j_aged(t) = interp1(P_curve, j_grid, min(P_EL(t), P_curve(end)), 'linear');
+            g_aged(t) = N_mod*N_cell*m_cell(j_aged(t));
+            r_deg(t) = 30*max(1, j_aged(t)^2);              % Schofield Eq. 28
+        end
+    end
+    V_now = V_now + 1e-6*r_deg(t)*dt;
+    if V_now >= V_deg_max
+        replacement_due = true;          % replaced at the end of this year
+    end
+    V_deg(t) = V_now;
+end
+if replacement_due                       % threshold passed in the last year: replaced at its end
+    replacement_years(end+1) = year_col(N);
+end
+
+runs_aged = g_aged > 0;
+ageing_total_V = sum(r_deg)*dt/1e6;      % total ageing over 10 years, V
+
+% Which operation causes the damage (actual current density)
+j_edges = [0.1 0.5 1.0 1.5 2.0001];
+band_names = {'0.1-0.5 A/cm2','0.5-1.0 A/cm2','1.0-1.5 A/cm2','1.5-2.0 A/cm2'};
+band_tab = zeros(4,3);
+for bnd = 1:4
+    kb = runs_aged & j_aged >= j_edges(bnd) & j_aged < j_edges(bnd+1);
+    band_tab(bnd,:) = [nnz(kb), sum(r_deg(kb))*dt/1e6, 100*sum(r_deg(kb))/sum(r_deg)];
+end
+degradation_bands = table(band_names', band_tab(:,1), band_tab(:,2), band_tab(:,3), ...
+    'VariableNames', {'Current_density','Hours','Ageing_V','Share_pct'});
+
+% Performance indicators
+e_aged = nan(N,1);
+e_aged(runs_aged) = 1000*P_EL(runs_aged)./g_aged(runs_aged);     % kWh/kg H2
+LHV_H2 = 33.33;                          % kWh/kg
+eff_fresh = 100*LHV_H2*sum(g)/(1000*sum(P_EL));
+eff_aged  = 100*LHV_H2*sum(g_aged)/(1000*sum(P_EL(runs_aged)));   % operating efficiency of the aged stack
+eff_aged_overall = 100*LHV_H2*sum(g_aged)/(1000*sum(P_EL));       % fixed-allocation indicator (not a physical efficiency)
+E_unused_aged_GWh = sum(P_EL(below_aged_min))*dt/1000;            % power the aged stack cannot use
+H2_loss_pct = 100*(1 - sum(g_aged)/sum(g));
+
+% Checks
+assert(all(isfinite(j_aged)) && all(isfinite(g_aged)), 'Aged current or hydrogen contains NaN or Inf.');
+assert(all(r_deg(~runs_aged) == 0), 'Degradation while the stack is not running.');
+assert(all(r_deg(runs_aged) >= 30 - 1e-9), 'Degradation rate below 30 uV/h while running.');
+assert(abs(sum(band_tab(:,2)) - ageing_total_V) < 1e-9, 'Degradation bands do not add up.');
+assert(all(V_deg >= 0), 'Negative degradation voltage.');
+assert(all(j_aged(runs_aged) <= j_h(runs_aged) + 1e-9), 'Aged stack runs at a higher current than a new one.');
+assert(all(g_aged <= g + 1e-6), 'Aged stack makes more hydrogen than the fresh one.');
+
+%% 10. YEARLY SUMMARY
+
+yr_tab = zeros(n_years, 18);
+for i = 1:n_years
+    k = (year_col == years_sim(i));
+    k_first = find(k,1,'first');
+    yr_tab(i,:) = [years_sim(i), ...
+        sum(P_RES(k))*dt/1000, ...                % renewable energy, GWh
+        sum(P_EL(k))*dt/1000, ...                 % electrolyzer energy, GWh
+        sum(g(k))*dt/1e6, ...                     % H2 produced, kt
+        1000*sum(P_EL(k))/sum(g(k)), ...          % average energy per kg, kWh/kg
+        100*(sum(g(k))/sum(g_const55(k)) - 1), ...% H2 gain vs 55 kWh/kg, %
+        sum(NH3_rate(k))*dt/1e6, ...              % NH3, kt
+        M(mod(k_first-2,N)+1)/1000, ...           % H2 in storage at start of year, t
+        max(M(k))/1000, ...                       % highest H2 in storage, t
+        M(find(k,1,'last'))/1000, ...             % H2 in storage at end of year, t
+        sum(P_curtailed(k))*dt/1000, ...          % curtailed, GWh
+        nnz(on & k), ...                          % hours on
+        sum(r_deg(k))*dt/1e6, ...                 % ageing in the year, V
+        V_deg(find(k,1,'last')), ...              % degradation voltage at year end, V
+        ismember(years_sim(i), replacement_years), ...   % stack replaced at the end of the year
+        sum(g_aged(k))*dt/1e6, ...                % H2 the aged stack would make, kt
+        100*(1 - sum(g_aged(k))/sum(g(k))), ...   % hydrogen loss due to degradation, %
+        1000*sum(P_EL(k & runs_aged))/sum(g_aged(k))];   % energy per kg of the aged stack, kWh/kg
+end
+yearly = array2table(yr_tab, 'VariableNames', {'Year','RES_GWh','EL_GWh','H2_produced_kt', ...
+    'Avg_kWh_per_kg','H2_gain_vs_55_pct','NH3_kt','H2_storage_start_t','H2_storage_max_t', ...
+    'H2_storage_end_t','Curtailed_GWh','Hours_on','Ageing_V','V_deg_end_V','Replaced_end_of_year', ...
+    'H2_aged_kt','H2_loss_pct','Aged_kWh_per_kg'});
+
+%% 11. DISPLAY RESULTS
+
+fprintf('\n=============================================\n');
+fprintf(' CASE 5 - DEGRADATION - 2014-2023 - BAT\n');
+fprintf('=============================================\n');
+fprintf('Renewable energy, 10 years     = %.3f GWh\n', sum(P_RES)*dt/1000);
+fprintf('Electrolyzer energy, 10 years  = %.3f GWh\n', sum(P_EL)*dt/1000);
+fprintf('ASU + HBR energy, 10 years     = %.3f GWh\n', sum(P_aux)*dt/1000);
+fprintf('Hydrogen generation, 10 years  = %.3f kt\n', sum(g)*dt/1e6);
+fprintf('Same power at 55 kWh/kg        = %.3f kt (gain %.2f %%)\n', ...
+    sum(g_const55)*dt/1e6, 100*(sum(g)/sum(g_const55) - 1));
+fprintf('Average energy per kg          = %.3f kWh/kg (range %.2f - %.2f)\n', ...
+    1000*sum(P_EL)/sum(g), min(e_kWh_kg(on)), max(e_kWh_kg(on)));
+fprintf('Average electrolyzer load      = %.1f %% when on (median %.1f %%)\n', ...
+    mean(load_pct(on)), percentile_simple(load_pct(on), 50));
+fprintf('Electrolyzer off hours         = %d (of which wind + PV > 0: %d)\n', nnz(~on), nnz(~on & P_RES > 0));
+fprintf('Required hydrogen storage      = %.3f tonnes\n', S/1000);
+fprintf('Storage is full in             = %s\n', char(t_stamp(k_max)));
+fprintf('Minimum tank for final H2 profile = %.3f t (gap %.3f t)\n', S_opt_final/1000, tank_gap_t);
+fprintf('H2 imbalance over 10 years     = %.3f kg\n', H2_imbalance_kg);
+fprintf('Battery capacity               = %.3f MWh\n', C_B);
+fprintf('Battery max discharge power    = %.3f MW\n', max(P_discharge));
+fprintf('Ammonia, 10 years              = %.3f kt (%.3f kt/yr)\n', ...
+    sum(NH3_rate)*dt/1e6, sum(NH3_rate)*dt/1e6/n_years);
+fprintf('Total curtailed renewable energy = %.3f GWh\n', sum(P_curtailed)*dt/1000);
+fprintf('  of which electrolyzer off (surplus below minimum load) = %.3f GWh\n', sum(P_curtailed(~on))*dt/1000);
+fprintf('  of which electrolyzer at rated power                   = %.3f GWh\n', sum(P_curtailed(on))*dt/1000);
+
+edges = [0 25 47 75 100.01];
+names = {'4-25 %','25-47 %','47-75 %','75-100 %'};
+fprintf('\nHours by electrolyzer load (when on):\n');
+for b = 1:4
+    fprintf('  %-9s %6d hours\n', names{b}, nnz(on & load_pct >= edges(b) & load_pct < edges(b+1)));
+end
+
+fprintf('\n--- DEGRADATION (Schofield Eq. 28, calculated from the operation) ---\n');
+fprintf('Total ageing, 10 years         = %.3f V (%.3f V per year)\n', ageing_total_V, ageing_total_V/n_years);
+fprintf('Hours on per year              = %.0f\n', nnz(on)/n_years);
+fprintf('Stack replacements (1 V)       = %d, at the end of: %s\n', numel(replacement_years), mat2str(replacement_years));
+fprintf('Highest degradation voltage    = %.3f V\n', max(V_deg));
+fprintf('Ageing from j <= 1 A/cm2 (30 uV/h when running) = %.1f %%\n', 100*sum(r_deg(runs_aged & j_aged <= 1))/sum(r_deg));
+fprintf('Ageing from j >  1 A/cm2 (30 j^2 uV/h)     = %.1f %%\n', 100*sum(r_deg(runs_aged & j_aged > 1))/sum(r_deg));
+fprintf('Voltage-based energy increment  = %.2f kWh/kg (26.59 x mean V_deg in hours the aged stack runs;\n', ...
+    2*c.F/c.M_H2/3.6e6*mean(V_start(runs_aged)));
+fprintf('                                   at a fixed current density - the fixed-power comparison is the energy per kg below)\n');
+fprintf('\n--- PERFORMANCE: fresh vs aged electrolyzer (same power every hour) ---\n');
+fprintf('Hydrogen, 10 years             = %.1f kt fresh, %.1f kt aged (loss %.1f %%)\n', ...
+    sum(g)/1e6, sum(g_aged)/1e6, H2_loss_pct);
+fprintf('Energy per kg                  = %.2f kWh/kg fresh, %.2f kWh/kg aged\n', ...
+    1000*sum(P_EL)/sum(g), 1000*sum(P_EL(runs_aged))/sum(g_aged));
+fprintf('Efficiency (LHV), operating    = %.1f %% fresh, %.1f %% aged (hours the aged stack runs)\n', eff_fresh, eff_aged);
+fprintf('Fixed-allocation indicator     = %.1f %% fresh, %.1f %% aged (aged H2 / same total electricity; not a physical efficiency)\n', eff_fresh, eff_aged_overall);
+fprintf('Ammonia the lost H2 would make = %.1f kt/yr\n', (sum(g) - sum(g_aged))*NH3_per_H2/1e6/n_years);
+fprintf('Hours below the aged minimum   = %d (aged stack cannot run; %.2f GWh not used, indicator only)\n', ...
+    nnz(below_aged_min), E_unused_aged_GWh);
+fprintf('Each 0.1 V of degradation adds %.2f kWh/kg\n', 0.1*2*c.F/c.M_H2/3.6e6);
+fprintf('\nAgeing by current density:\n');
+disp(degradation_bands);
+
+fprintf('\nYearly summary:\n');
+disp(yearly);
+
+%% 12. PLOTS
+
+figure('Name','Case 5 - operation 2014-2023', 'Color','w');
+subplot(3,1,1);
+plot(t_stamp, P_RES, 'b'); hold on;
+plot(t_stamp, P_EL, 'Color',[0.85 0.4 0.1]);
+ylabel('MW'); legend('Wind + PV','Electrolyzer');
+title('Case 5 - operation (same as Case 4)');
+grid on;
+subplot(3,1,2);
+plot(t_stamp, M/1000, 'b'); hold on; yline(S/1000, 'r:');
+ylabel('H_2 stored (t)'); grid on;
+subplot(3,1,3);
+plot(t_stamp, E, 'Color',[0.5 0.2 0.7]); hold on; yline(C_B, 'r:');
+ylabel('Battery (MWh)'); xlabel('Time'); grid on;
+
+figure('Name','Case 4 - electrolyzer efficiency', 'Color','w');
+subplot(1,2,1);
+plot(100*P_box/P_EL_rated, e_grid, 'k', 'LineWidth', 1.5); hold on;
+yline(SEC_H2_tully, 'r--', 'Tully: 55 kWh/kg', 'LabelHorizontalAlignment','left');
+xlabel('Electrolyzer load (% of rated)'); ylabel('Energy (kWh/kg H_2)');
+title('Schofield model: energy per kg vs load'); grid on;
+subplot(1,2,2);
+histogram(load_pct(on), 0:2:100, 'FaceColor',[0.85 0.4 0.1]);
+xlabel('Electrolyzer load (% of rated)'); ylabel('Hours (10 years)');
+title('How the electrolyzer is loaded'); grid on;
+
+figure('Name','Case 5 - degradation', 'Color','w');
+subplot(2,1,1);
+plot(t_stamp, V_deg, 'Color',[0.75 0.1 0.1]); hold on;
+yline(V_deg_max, 'k--', 'Replacement at 1 V', 'LabelHorizontalAlignment','left');
+ylabel('V_{deg} (V)'); title('Case 5 - degradation voltage of the stack (Schofield Eq. 28)'); grid on;
+subplot(2,1,2);
+bar(categorical(band_names, band_names), band_tab(:,2), 'FaceColor',[0.75 0.1 0.1]);
+ylabel('Ageing over 10 years (V)'); title('Which current densities cause the damage'); grid on;
+
+figure('Name','Case 5 - performance of the aged electrolyzer', 'Color','w');
+subplot(1,3,1);
+bar(years_sim, [yearly.H2_produced_kt, yearly.H2_aged_kt]);
+ylabel('H_2 (kt)'); legend('Fresh','Aged', 'Location','south'); title('Hydrogen per year'); grid on;
+subplot(1,3,2);
+bar(years_sim, [yearly.Avg_kWh_per_kg, yearly.Aged_kWh_per_kg]);
+ylabel('kWh/kg H_2'); legend('Fresh','Aged', 'Location','north'); title('Energy per kg'); grid on;
+subplot(1,3,3);
+for Vd = [0 0.5 1.0]
+    plot(j_grid, V_grid + Vd, 'LineWidth', 1.3); hold on;
+end
+xlabel('Current density (A/cm^2)'); ylabel('Cell voltage (V)');
+legend('V_{deg} = 0 (new)','V_{deg} = 0.5 V','V_{deg} = 1.0 V (replace)', 'Location','northwest');
+title('Polarization curve: new vs aged'); grid on;
+
+%% 13. EXPORT RESULTS
+
+hourly_results = table( ...
+    (1:N)', data(:,1), data(:,2), data(:,3), hour_of_day, ...
+    P_wind, P_solar, P_RES, P_EL, load_pct, e_kWh_kg, P_aux, P_aux_from_RES, ...
+    P_charge, P_discharge, E, P_curtailed, g, g_const55, d, M/1000, NH3_rate, N2_rate, ...
+    j_h, j_aged, r_deg, V_deg, g_aged, e_aged, ...
+    'VariableNames',{'Hour','Year','Month','Day','Hour_LST', ...
+    'Wind_MW','Solar_MW','RES_MW','Electrolyzer_MW','Electrolyzer_load_pct','kWh_per_kg', ...
+    'ASU_HBR_demand_MW','ASU_HBR_from_RES_MW','Battery_charge_MW','Battery_discharge_MW', ...
+    'Battery_MWh','Curtailed_MW','H2_generation_kg_h','H2_at_55kWh_kg_h','H2_demand_kg_h', ...
+    'H2_storage_tonnes','NH3_kg_h','N2_kg_h', ...
+    'Current_density_new_A_cm2','Current_density_aged_A_cm2','Degradation_rate_uV_h','V_deg_V','H2_aged_kg_h','Aged_kWh_per_kg'});
+
+writetable(hourly_results, 'case5_degradation_2014_2023_hourly.csv');
+writetable(yearly, 'case5_degradation_2014_2023_yearly.csv');
+writetable(degradation_bands, 'case5_degradation_by_current_density.csv');
+
+fprintf('\nHourly and yearly results exported successfully.\n');
+fprintf('Simulation completed.\n');
+
+
+%% ================================================================
+%  LOCAL FUNCTIONS
+%% ================================================================
+
+function V = cell_voltage(j, T, c)
+% Schofield et al. cell voltage (undegraded): V_oc + V_act + V_ohm
+Vrev = (c.dH - T*c.dS)/(2*c.F);
+Voc = Vrev + c.R*T/(2*c.F)*log((c.P_H2/c.P0)*sqrt(c.P_O2/c.P0));
+i0an  = c.gam_an *c.i0ref_an *exp(-c.Ea_an /c.R*(1/T - 1/c.Tref));
+i0cat = c.gam_cat*c.i0ref_cat*exp(-c.Ea_cat/c.R*(1/T - 1/c.Tref));
+Vact = c.R*T/(c.alpha_an*c.F)*asinh(j./(2*i0an)) + c.R*T/(c.alpha_cat*c.F)*asinh(j./(2*i0cat));
+sigma = (0.00514*c.lam - 0.00326)*exp(1268*(1/303 - 1/T));
+V = Voc + Vact + c.delta./sigma.*j;
+end
+
+
+function g = h2_from_power(P_EL, P_box, G_box, P_min)
+% Hydrogen (kg/h) from electrolyzer power (MW) along the efficiency curve; 0 when off
+g = zeros(size(P_EL));
+on = P_EL > 0;
+assert(all(P_EL(on) >= P_min - 1e-9 & P_EL(on) <= P_box(end) + 1e-9), ...
+    'Electrolyzer power outside the efficiency curve.');
+% clamp to the curve range: rounding can leave P_EL a hair (~1e-13 MW) outside it,
+% and interp1 returns NaN outside the range
+P_q = min(max(P_EL(on), P_box(1)), P_box(end));
+g(on) = interp1(P_box, G_box, P_q, 'linear');
+assert(all(isfinite(g)), 'Hydrogen production contains NaN or Inf.');
+end
+
+
+function [P_EL, P_aux, P_charge, P_discharge, P_curtailed, E, C_B, E_start, refilled_pass1] = ...
+         priority_rule(P_RES, d, e_aux_HBR, P_EL_rated, P_min)
+% Every hour: ASU + HBR first, battery refill second, electrolyzer third.
+% The electrolyzer runs when the surplus after the ASU + HBR (actual demand) is at
+% least P_min, and the refill never pushes it below P_min. When it is off, the
+% leftover refills the battery and the rest is curtailed. The decade is run twice
+% so that the battery is cyclic.
+N = numel(P_RES);
+P_aux = e_aux_HBR*d/1000;                % MW
+P_EL = zeros(N,1);
+P_charge = zeros(N,1);
+P_discharge = zeros(N,1);
+P_curtailed = zeros(N,1);
+R_end = zeros(N,1);
+R = 0;
+C_B = 0;
+R_start = 0;
+refilled_pass1 = false;
+for pass = 1:2
+    if pass == 2
+        R_start = R;
+    end
+    for t = 1:N
+        R_before = R;
+        surplus = P_RES(t) - P_aux(t);
+        if surplus < 0                           % renewables cannot cover the ASU + HBR
+            P_discharge(t) = -surplus;
+            P_charge(t) = 0;
+            P_EL(t) = 0;
+            P_curtailed(t) = 0;
+            R = R - surplus;
+        elseif surplus >= P_min                  % electrolyzer on (actual hourly demand)
+            recharge = min(R, surplus - P_min);
+            P_charge(t) = recharge;
+            P_discharge(t) = 0;
+            P_EL(t) = min(P_EL_rated, surplus - recharge);
+            P_curtailed(t) = surplus - recharge - P_EL(t);
+            R = R - recharge;
+        else                                     % electrolyzer off
+            recharge = min(R, surplus);
+            P_charge(t) = recharge;
+            P_discharge(t) = 0;
+            P_EL(t) = 0;
+            P_curtailed(t) = surplus - recharge;
+            R = R - recharge;
+        end
+        C_B = max(C_B, R);
+        R_end(t) = R;
+        if pass == 1 && R_before > 0 && R == 0
+            refilled_pass1 = true;
+        end
+    end
+end
+E = C_B - R_end;
+E_start = C_B - R_start;
+end
+
+
+function v = percentile_simple(x, p)
+% p-th percentile without the Statistics Toolbox (nearest rank)
+x = sort(x(~isnan(x)));
+if isempty(x)
+    v = NaN;
+    return;
+end
+v = x(max(1, ceil(p/100*numel(x))));
+end
+
+
+function [d, M, S] = lp_storage(g, d_prev, Dmin, Dmax, Rmax, options)
+% Tully Eq. 10 for a given hydrogen production g, exactly as in the paper:
+% minimize S; M_t = M_t-1 + g_t - d_t; 0 <= M_t <= S; Dmin <= d_t <= Dmax;
+% |d_t - d_t-1| <= Rmax (t = 2..N); M_0 = M_N.
+% If d_prev is given (C4): keep S at its minimum and take, among the schedules with
+% that same storage, the one closest to d_prev (sum of |d - d_prev|).
+N = numel(g);
+t = (1:N)';
+prev = [N; (1:N-1)'];
+nv = 2*N + 1;                            % x = [d; M; S]
+
+Aeq = sparse([t; t; t], [t; N+t; N+prev], [ones(N,1); ones(N,1); -ones(N,1)], N, nv);
+A_st = sparse([t; t], [N+t; nv*ones(N,1)], [ones(N,1); -ones(N,1)], N, nv);
+r = (1:N-1)';
+A_r = sparse([r; r], [r+1; r], [ones(N-1,1); -ones(N-1,1)], N-1, nv);
+A = [A_st; A_r; -A_r];
+b = [zeros(N,1); Rmax*ones(2*(N-1),1)];
+lb = [Dmin*ones(N,1); zeros(N+1,1)];
+ub = [Dmax*ones(N,1); inf(N+1,1)];
+f = [zeros(2*N,1); 1];
+
+[x,~,flag] = linprog(f, A, b, Aeq, g, lb, ub, options);
+assert(flag == 1, 'Storage LP did not reach a confirmed optimum.');
+d = x(1:N);
+M = x(N+1:2*N);
+S = x(nv);
+
+if ~isempty(d_prev)
+    nv2 = nv + N;                        % x = [d; M; S; u], u >= |d - d_prev|
+    Aeq2 = [Aeq, sparse(N,N)];
+    A_up = sparse([t; t], [t; nv+t], [ones(N,1); -ones(N,1)], N, nv2);
+    A_dn = sparse([t; t], [t; nv+t], [-ones(N,1); -ones(N,1)], N, nv2);
+    A2 = [A, sparse(size(A,1),N); A_up; A_dn];
+    b2 = [b; d_prev; -d_prev];
+    lb2 = [lb; zeros(N,1)];
+    ub2 = [ub; inf(N,1)];
+    ub2(nv) = S*(1 + 1e-6);              % keep the minimum storage
+    f2 = [zeros(nv,1); ones(N,1)];
+    [x2,~,flag2] = linprog(f2, A2, b2, Aeq2, g, lb2, ub2, options);
+    if flag2 == 1
+        d = x2(1:N);
+        M = x2(N+1:2*N);
+        S = x2(nv);
+    else
+        warning('Closest-schedule step failed in this round; using the plain Eq. 10 schedule.');
+    end
+end
+end
