@@ -1,0 +1,1042 @@
+%% ================================================================
+%  CASE 8 - DEGRADATION-AWARE EMS FOR THE 47 ELECTROLYZER MODULES
+%  New-site application | 2014-2023 (87,600 h) | BAT flexibility
+%
+%  Renewable input: total_res_power.xlsx (sheet 'Total power')
+%  Time step: 1 hour
+%
+%  Case 8 = Case 7 with ONE change: the 47 modules are run by a degradation-aware
+%  energy management system (EMS) instead of the fixed order. The rest of the plant
+%  (priority rule, HBR, tank, battery) is solved exactly as in Case 7. The EMS decides,
+%  every hour, HOW MANY modules run and WHICH ones:
+%   1. OPERATING WINDOW (load sharing): keep every running module between
+%      j_low = 1.0 and j_high = 1.4 A/cm2:
+%         start a module only when the per-module current would exceed j_high:
+%            n_need = ceil( P_EL / P_mod(j_high) )
+%         stop a module only when the per-module current would drop below j_low:
+%            n_keep = min( n_running, floor( P_EL / P_mod(j_low) ) )
+%         n_target = min( 47, max(n_need, n_keep) )
+%      Why: Schofield Eq. 28 gives 30 uV/h up to 1 A/cm2 and 30 j^2 above, so the ageing
+%      per MWh, r(j)/P_mod(j), is lowest at 1 A/cm2. Running below 1 A/cm2 costs the same
+%      30 uV/h for less power (wasteful); far above it costs j^2. The window keeps the
+%      modules close to 1 A/cm2, and its width (hysteresis) avoids switching a module
+%      for every small change of power. Efficiency is also much better than near rated.
+%   2. MINIMUM ON 3 h / OFF 2 h: a module that started runs at least 3 h; a module that
+%      stopped stays off at least 2 h (avoids short on/off cycles).
+%   3. WEAR BALANCING: modules are started least-aged first (lowest V_deg, then fewest
+%      running hours) and stopped most-aged first.
+%  Ageing is one-way, as in Cases 5-7: Schofield Eq. 28 at each module's own j +
+%  mu_sd = 100 uV per on-to-off transition; replacement at 1 V at the end of the year.
+%  The script also runs the EMS features one by one on the same power (feature
+%  contributions) and the published shutdown-penalty sensitivity (0, 20, 100, 230 uV).
+%
+%  IMPLEMENTATION ASSUMPTIONS (new in Case 8):
+%   H1. Operating window 1.0-1.4 A/cm2 (lower edge from Schofield Eq. 28, see above;
+%       upper edge chosen by testing windows on the same plant power (Case 7 power, all
+%       other EMS features on, 100 uV per shutdown); total ageing of all modules, 10 years:
+%          j <= 1.0 (no window) 103.6 V | 1.0-1.2  95.8 V | 1.0-1.3  94.1 V
+%          1.0-1.4               93.4 V | 1.0-1.5  93.9 V | 0.9-1.4  95.0 V
+%          0.8-1.6               96.4 V | 0.5-1.4  98.9 V
+%       -> 1.0-1.4 gave the lowest total ageing). Power is shared equally among
+%       running modules; physics may push a module outside the window (at very low power,
+%       or above 47 x P_mod(1.4) = all modules running), always within [0.1, 2] A/cm2.
+%   H2. Minimum ON 3 h / OFF 2 h are EMS design parameters (not from the reference
+%       studies). Physics overrides them: if the electrolyzer power is 0, or too low to
+%       keep every must-run module at its minimum, modules are stopped anyway (counted as
+%       overrides). If too many modules are locked off to absorb the power, the extra
+%       power is curtailed (reported).
+%   H3. Wear balancing ranks modules by degradation voltage, then by running hours. In
+%       the plant solve (new modules) the ranking does not change the hydrogen.
+%   H5. The window's hysteresis makes the hydrogen of an hour depend on the previous hours,
+%       so the hourly HBR schedule settles less tightly between rounds: the rounds stop
+%       when the schedule changes by less than 150 kg/h (3 % of the HBR minimum), with the
+%       Case 7 limits on the hydrogen imbalance (2 t) and the tank (1 kg) unchanged.
+%   H4. The EMS acts only on the electrolyzer modules; priority rule, HBR schedule, tank
+%       and battery follow the Case 7 method. One-way ageing as G4 (a module below its
+%       own aged minimum cannot run: forced by ageing, counted; the power is then re-shared
+%       among the remaining modules). Each module is limited to its ELECTRICAL rating of
+%       19.85 MW whatever its age (as F2/G1): an aged module at full power runs below
+%       2 A/cm2. The inverse table j(V, P) therefore only needs powers up to 19.85 MW.
+%  ASSUMPTIONS OF CASE 7: G1, G3, G5 (convergence tolerances), G6.  CASE 6: E1, E3, E4.
+%  CASE 5: D1, D2, D3.  CASE 4: C1-C4.  CASES 1-3: A3-A7, B1-B4.
+%% ================================================================
+
+clear;
+clc;
+close all;
+
+%% 1. PARAMETERS
+
+years_sim = 2014:2023;
+n_years = numel(years_sim);
+dt = 1;                    % hours
+
+% Plant                                                        [Tully Table 2]
+P_EL_nominal = 933;        % MW
+N_mod = 47;                % modules
+fraction_EL_case2 = 0.933; % used ONLY to size the HBR exactly as in Cases 2-3
+SEC_H2_tully = 55;         % kWh/kg H2, used ONLY for the HBR sizing and comparison
+
+% Ammonia                                                      [Tully Fig. 3, Sec. 3.2]
+H2_mass_fraction = 0.18;
+N2_mass_fraction = 0.82;
+NH3_per_H2 = 1/H2_mass_fraction;                   % 5.56 kg NH3 per kg H2
+N2_per_H2  = N2_mass_fraction/H2_mass_fraction;    % 4.56 kg N2 per kg H2
+SEC_HBR = 0.6;             % kWh/kg NH3
+SEC_ASU = 0.119;           % kWh/kg N2
+SEC_aux_per_H2 = NH3_per_H2*SEC_HBR + N2_per_H2*SEC_ASU;     % = 3.87544 kWh/kg H2
+
+fT = 0.40;                 % Turndown flexibility              [Table 3]
+fR = 0.20;                 % Ramping flexibility
+
+% Schofield PEM cell                                           [Capstone doc, Paper 2]
+c.F = 96485;  c.R = 8.314;  c.M_H2 = 2.016e-3;
+c.dH = 285830;  c.dS = 163.28;  c.Tref = 298.15;  c.P0 = 1;
+c.T = 353.15;              % 80 C operating temperature
+c.P_H2 = 30;  c.P_O2 = 1;  % bar
+c.alpha_an = 0.58;  c.alpha_cat = 1.28;
+c.i0ref_cat = 1e-3;  c.Ea_cat = 0;
+c.gam_an  = 0.75*0.9e-3*6/(11.66*2.9e-7);         % = 1198 (roughness, anode)
+c.gam_cat = 0.75*0.3e-3*6/(21.45*2.2e-7);         % = 286  (roughness, cathode)
+c.delta = 1.75e-2;  c.lam = 21;
+A_cell = 450;              % cm2
+j_min = 0.1;  j_rated = 2.0;   % A/cm2
+e_BoP = 5.1;               % kWh/kg H2
+eta_comp = 0.7;  gamma_c = 1.41;  T_in = 298.15;  P_in = 30;  P_out = 100;
+
+mu_sd = 100;               % uV per shutdown (Elizetxea-Navarro et al., 2026)
+max_iter = 15;             % maximum number of rounds
+tol_H2_kg = 2000;          % kg, 10-year hydrogen imbalance (G5: staged curve, 2-cycle)
+tol_S_kg = 1;              % kg, storage size stable between rounds
+tol_d = 150;               % kg H2/h, hourly HBR schedule stable between rounds (H5)
+V_deg_max = 1.0;           % V, replacement threshold of a module (Schofield p. 18)
+
+% EMS parameters (H1-H3)
+ems_cfg.j_low = 1.0;       % A/cm2, stop a module below this (minimum ageing per MWh)
+ems_cfg.j_high = 1.4;      % A/cm2, start a module above this
+ems_cfg.T_on = 3;          % h, minimum ON time
+ems_cfg.T_off = 2;         % h, minimum OFF time
+ems_cfg.balance = true;    % wear balancing
+ems_cfg.share = true;      % load sharing
+
+%% 2. CALIBRATION OF THE ANODE KINETICS (C2)
+
+% Schofield Fig. 3: 1 bar, 76 C
+jf = [0.10 0.25 0.50 1.00 1.50 2.00 2.50 3.00 3.50 4.00 4.50 4.90];
+Vf = [1.582 1.646 1.711 1.808 1.886 1.955 2.021 2.084 2.144 2.200 2.260 2.306];
+Tf = 273.15 + 76;
+cfit = c;  cfit.P_H2 = 1;  cfit.Ea_an = 0;
+fitcost = @(x) sum((cell_voltage(jf, Tf, setfield(cfit,'i0ref_an',10^x)) - Vf).^2);
+x_fit = fminsearch(fitcost, -7, optimset('TolX',1e-10,'TolFun',1e-14));
+i0_fit = 10^x_fit;                         % i0_ref with Ea = 0, i.e. the value at 76 C
+fit_err_mV = 1e3*max(abs(cell_voltage(jf, Tf, setfield(cfit,'i0ref_an',i0_fit)) - Vf));
+
+% Ea: 0.08 V drop between 60 and 80 C at 1 A/cm2, keeping the 76 C fit unchanged
+withEa = @(Ea) setfield(setfield(c,'Ea_an',Ea),'i0ref_an', i0_fit*exp(Ea/c.R*(1/Tf - 1/c.Tref)));
+gap = @(Ea) cell_voltage(1, 333.15, withEa(Ea)) - cell_voltage(1, 353.15, withEa(Ea)) - 0.08;
+Ea_an = fzero(gap, [0 3e5]);
+c = withEa(Ea_an);
+
+fprintf('Calibration: i0_ref,an = %.3e A/cm2 (at 25 C), Ea_an = %.1f kJ/mol, max error vs Fig. 3 = %.1f mV\n', ...
+    c.i0ref_an, Ea_an/1e3, fit_err_mV);
+
+%% 3. ELECTROLYZER SIZE AND EFFICIENCY CURVE (ONE BOX, C1)
+
+% Compressor work 30 -> 100 bar, single stage, isentropic efficiency 0.7
+w_comp = (1/eta_comp)*gamma_c/(gamma_c-1)*c.R*T_in/c.M_H2*((P_out/P_in)^((gamma_c-1)/gamma_c) - 1);
+e_comp = w_comp/3.6e6;                     % kWh/kg H2 (= 0.70)
+e_aux = e_BoP + e_comp;                    % kWh/kg H2 (= 5.80)
+
+m_cell = @(j) A_cell*j/(2*c.F)*c.M_H2*3600;                 % kg H2/h per cell (Faraday)
+P_mod_rated = P_EL_nominal/N_mod;                           % MW per module
+W_cell_rated = A_cell*j_rated*cell_voltage(j_rated, c.T, c) + e_aux*m_cell(j_rated)*1000;   % W per cell
+N_cell = floor(P_mod_rated*1e6/W_cell_rated);               % cells per module (= 9,989)
+
+j_grid = linspace(j_min, j_rated, 4001)';
+V_grid = cell_voltage(j_grid, c.T, c);
+G_box = N_mod*N_cell*m_cell(j_grid);                                      % kg H2/h
+P_box = N_mod*N_cell*(A_cell*j_grid.*V_grid + e_aux*m_cell(j_grid)*1000)/1e6;   % MW
+e_grid = 1000*P_box./G_box;                                                % kWh/kg H2
+
+P_EL_rated = P_box(end);                   % rated electrolyzer power, MW (933)
+
+% ONE MODULE (G1): curves of a single module
+P_mod_curve = P_box/N_mod;                 % MW, power of one module vs j
+G_mod_curve = G_box/N_mod;                 % kg H2/h of one module vs j
+B_box = N_mod*N_cell*A_cell*j_grid/1e6;    % extra MW per volt of degradation (whole electrolyzer)
+B_mod = B_box/N_mod;                       % extra MW per volt of degradation, one module
+P_mod_rated = P_mod_curve(end);            % 19.85 MW
+P_mod_min = P_mod_curve(1);                % 0.82 MW
+P_min = P_mod_min;                         % electrolyzer minimum = one module (G1)
+
+ems_cfg.P_low = interp1(j_grid, P_mod_curve, ems_cfg.j_low);     % MW per module at j_low
+ems_cfg.P_high = interp1(j_grid, P_mod_curve, ems_cfg.j_high);   % MW per module at j_high
+fprintf('Energy per kg: %.2f kWh/kg at minimum, %.2f at rated; check 26.59 V + e_aux at rated: %.2f\n', ...
+    e_grid(1), e_grid(end), 2*c.F/c.M_H2/3.6e6*V_grid(end) + e_aux);
+
+
+% Inverse table j(V, P) of one module (all running modules solved at once)
+V_tab = (0:0.002:1.5)';
+P_tab = linspace(0, P_mod_rated, 4001)';
+J_tab = zeros(numel(V_tab), numel(P_tab));
+for iv = 1:numel(V_tab)
+    J_tab(iv,:) = interp1(P_mod_curve + B_mod*V_tab(iv), j_grid, P_tab, 'linear', 'extrap');
+end
+F_j = griddedInterpolant({V_tab, P_tab}, J_tab, 'linear');
+
+fprintf('Electrolyzer: %d modules x %d cells; module rated %.2f MW, minimum %.3f MW; total %.2f MW\n', ...
+    N_mod, N_cell, P_mod_rated, P_mod_min, P_EL_rated);
+fprintf('EMS: operating window %.1f-%.1f A/cm2 (%.2f-%.2f MW per module; all 47 above %.1f MW), min ON %d h / OFF %d h, wear balancing\n', ...
+    ems_cfg.j_low, ems_cfg.j_high, ems_cfg.P_low, ems_cfg.P_high, N_mod*ems_cfg.P_high, ems_cfg.T_on, ems_cfg.T_off);
+fprintf('Energy per kg: %.2f kWh/kg at minimum, %.2f at rated; check 26.59 V + e_aux at rated: %.2f\n', ...
+    e_grid(1), e_grid(end), 2*c.F/c.M_H2/3.6e6*V_grid(end) + e_aux);
+
+%% 4. IMPORT RENEWABLE ELECTRICITY
+
+filename = 'total_res_power.xlsx';
+assert(isfile(filename), ...
+    'Excel file not found. Put it in the MATLAB current folder.');
+
+data = readmatrix(filename, 'Sheet', 'Total power');
+assert(size(data,2) >= 7, ...
+    'The Total power sheet must contain at least 7 columns.');
+
+valid = all(isfinite(data(:,1:7)), 2);
+data = data(valid,:);
+data = data(ismember(data(:,1), years_sim),:);
+
+N = 8760*n_years;
+assert(size(data,1) == N, ...
+    'Expected exactly 8760 hourly records for each of the 10 years.');
+
+year_col = data(:,1);
+for y = years_sim
+    assert(nnz(year_col == y) == 8760, ...
+        'Year %d must contain exactly 8760 hourly records.', y);
+end
+
+P_wind  = data(:,5);
+P_solar = data(:,6);
+P_RES   = data(:,7);
+hour_of_day = data(:,4);
+
+assert(all(hour_of_day >= 0 & hour_of_day <= 23), 'Invalid hour column.');
+
+t_stamp = datetime(data(:,1), data(:,2), data(:,3)) + hours(hour_of_day);
+assert(t_stamp(1) == datetime(years_sim(1),1,1,0,0,0), ...
+    'The horizon must start at 1 January 2014, hour 0.');
+assert(t_stamp(end) == datetime(years_sim(end),12,31,23,0,0), ...
+    'The horizon must end at 31 December 2023, hour 23.');
+step = diff(t_stamp);
+leap_jump = (step == hours(25)) & (month(t_stamp(2:end)) == 3) & ...
+            (day(t_stamp(2:end)) == 1) & (hour(t_stamp(2:end)) == 0);
+assert(all(step == hours(1) | leap_jump), ...
+    'Hours are missing, repeated or out of order.');
+assert(nnz(leap_jump) == nnz(mod(years_sim,4) == 0), ...
+    'Unexpected number of skipped leap days.');
+
+assert(max(abs(P_RES - P_wind - P_solar)) < 1e-5, ...
+    'Wind + solar does not match total renewable power.');
+assert(all(P_RES >= -1e-8), 'Negative renewable power detected.');
+
+fprintf('\nRenewable data imported: %d-%d, %d hours.\n', years_sim(1), years_sim(end), N);
+
+%% 5. HBR SIZING - IDENTICAL TO CASES 2 AND 3
+
+kH2_tully = 1000/SEC_H2_tully;
+g_case2 = fraction_EL_case2*P_RES*kH2_tully;
+mu = mean(g_case2);
+gmax = max(g_case2);
+
+Dmax = mu / (1 + (mu/gmax - 1)*fT);      % kg H2/h, Eq. (6)
+Dmin = (1-fT)*Dmax;                      % corrected Eq. (7)
+Rmax = fR*Dmax;                          % kg H2/h per hour
+
+
+fprintf('HBR range %.3f to %.3f kg H2/h, ramp %.3f kg H2/h per hour\n', Dmin, Dmax, Rmax);
+fprintf('Electrolyzer runs when wind + PV - ASU/HBR demand >= %.2f MW (its minimum)\n', P_min);
+
+%% 6. SOLVE: PRIORITY RULE <-> EQ. 10, UNTIL THEY AGREE
+
+options = optimoptions('linprog', ...
+    'Display','none', ...
+    'ConstraintTolerance',1e-7, ...
+    'OptimalityTolerance',1e-7);
+
+run_ems = @(PEL, cfg, ageing, mu) ems_modules(PEL, year_col, years_sim, P_mod_curve, B_mod, ...
+    j_grid, N_cell, m_cell, F_j, cfg, ageing, mu, V_deg_max, dt, N_mod);
+h2_of = @(PEL) ems_h2(run_ems, PEL, ems_cfg);     % hydrogen of the NEW modules under the EMS
+
+fprintf('\nRound 0: Eq. 10 with the Case 2 hydrogen profile...\n');
+[d, ~, S_prev] = lp_storage(g_case2, [], Dmin, Dmax, Rmax, options);
+
+converged = false;
+for it = 1:max_iter
+    d_previous = d;
+    P_EL_it = priority_rule(P_RES, d, SEC_aux_per_H2, P_EL_rated, P_min);
+    g_it = h2_of(P_EL_it);
+    [d, ~, S_it] = lp_storage(g_it, d_previous, Dmin, Dmax, Rmax, options);    % Eq. 10 (+ C4)
+    P_EL_chk = priority_rule(P_RES, d, SEC_aux_per_H2, P_EL_rated, P_min);
+    imbalance_it = sum(h2_of(P_EL_chk) - d)*dt;                    % kg over 10 years
+    storage_change = abs(S_it - S_prev);
+    schedule_change = max(abs(d - d_previous));
+    fprintf('Round %d: H2 storage %.3f t (change %.3f kg), hydrogen imbalance %.3f kg, max schedule change %.1f kg/h\n', ...
+        it, S_it/1000, storage_change, imbalance_it, schedule_change);
+    S_prev = S_it;
+    % Stop only when all three are stable: hydrogen balance, tank size and the
+    % hourly HBR schedule (the closest-schedule step makes the schedule settle)
+    if abs(imbalance_it) < tol_H2_kg && storage_change < tol_S_kg && schedule_change < tol_d
+        converged = true;
+        break;
+    end
+end
+
+assert(converged, ...
+    'Rounds did not converge in %d rounds: results not valid.', max_iter);
+fprintf('Converged after %d rounds: imbalance %.3f kg, tank change %.3f kg, schedule change %.3f kg/h\n', ...
+    it, imbalance_it, storage_change, schedule_change);
+
+%% 7. CLOSING STEP: PRIORITY RULE ON THE FINAL SCHEDULE
+
+[P_EL, P_aux, P_charge, P_discharge, P_curtailed, E, C_B, E_start, refilled_pass1] = ...
+    priority_rule(P_RES, d, SEC_aux_per_H2, P_EL_rated, P_min);
+
+P_EL_alloc = P_EL;                       % power the priority rule gives the electrolyzer
+f8 = run_ems(P_EL_alloc, ems_cfg, false, 0);   % EMS with new modules (plant operation)
+g = f8.g;                                % hydrogen produced, kg/h
+P_cut = P_EL_alloc - f8.P_used;          % power the EMS could not use (modules locked off, H2)
+P_curtailed = P_curtailed + P_cut;       % -> curtailed
+P_EL = f8.P_used;                        % electrolyzer power actually used
+
+cs = cumsum((g - d)*dt);
+M_start = -min([0; cs]);
+M = M_start + cs;
+S = max([M_start; M]);
+
+H2_imbalance_kg = sum(g - d)*dt;
+
+P_batt = P_charge - P_discharge;
+P_aux_from_RES = P_aux - P_discharge;
+
+on = P_EL > 0;
+n_on = f8.n_on;                          % modules running (chosen by the EMS)
+P_per_mod = zeros(N,1);
+P_per_mod(on) = P_EL(on)./n_on(on);      % MW per running module
+load_pct = 100*P_EL/P_EL_rated;
+e_kWh_kg = nan(N,1);
+e_kWh_kg(on) = 1000*P_EL(on)./g(on);     % energy per kg in each hour
+
+NH3_rate = d*NH3_per_H2;
+N2_rate  = d*N2_per_H2;
+P_HBR_MW = NH3_rate*SEC_HBR/1000;
+P_ASU_MW = N2_rate*SEC_ASU/1000;
+
+g_const55 = P_EL*1000/SEC_H2_tully;      % H2 the SAME power would give at 55 kWh/kg
+[~, k_max] = max(M);
+
+%% 8. VERIFICATION
+
+assert(all(n_on(on) >= 1 & n_on(on) <= N_mod) && all(n_on(~on) == 0), 'Number of modules out of range.');
+assert(all(P_per_mod(on) >= P_mod_min - 1e-9 & P_per_mod(on) <= P_mod_rated + 1e-9), ...
+    'Module power outside [module minimum, module rated].');
+assert(f8.short_off == 0, 'Minimum OFF time violated (a locked module was started).');
+assert(f8.short_on <= f8.overrides, 'Minimum ON time violated without a physical override.');
+assert(all(P_cut >= -1e-9), 'EMS used more power than allocated.');
+
+assert(abs(H2_imbalance_kg) < tol_H2_kg, ...
+    'Hydrogen imbalance over 10 years is %.1f kg (limit %.0f kg): storage not cyclic.', ...
+    H2_imbalance_kg, tol_H2_kg);
+assert(all(d >= Dmin - 1e-5) && all(d <= Dmax + 1e-5), 'HBR load limits violated.');
+assert(max(abs(diff(d))) <= Rmax + 1e-5, 'HBR ramping constraint violated.');
+assert(all(M >= -1e-6), 'Negative hydrogen storage.');
+
+assert(all(P_EL == 0 | (P_EL >= P_min - 1e-9 & P_EL <= P_EL_rated + 1e-9)), ...
+    'Electrolyzer power outside {0} U [minimum, rated].');
+surplus_h = P_RES - P_aux;               % hourly surplus after the ASU + HBR (actual demand)
+assert(all(P_EL(surplus_h < P_min - 1e-9) == 0), ...
+    'Electrolyzer must be off when the surplus is below its minimum load.');
+assert(all(P_EL(surplus_h >= P_min & P_cut < 1e-9) >= P_min - 1e-9), ...
+    'Electrolyzer must run (at least at its minimum) when the surplus allows it.');
+assert(max(abs(P_HBR_MW + P_ASU_MW - P_aux)) < 1e-9, 'ASU + HBR demand inconsistent.');
+assert(all(P_curtailed >= -1e-9), 'Negative curtailment.');
+assert(max(abs(P_RES + P_discharge - P_aux - P_EL - P_charge - P_curtailed)) < 1e-6, ...
+    'Electricity balance violated.');
+assert(all(P_curtailed(on & P_EL < P_EL_rated - 1e-6 & P_cut < 1e-9) < 1e-6), ...
+    'Curtailment while the electrolyzer is running below rated power (and not EMS-limited).');
+
+E_prev = [E_start; E(1:end-1)];
+assert(max(abs(E - E_prev - P_batt*dt)) < 1e-6, 'Battery energy balance violated.');
+assert(min(E) > -1e-6 && max(E) <= C_B + 1e-6, 'Battery outside [0, capacity].');
+assert(abs(E(end) - E_start) < 1e-6, 'Battery is not cyclic.');
+assert(all(P_charge .* P_discharge < 1e-8), 'Battery charging and discharging simultaneously.');
+assert(abs(sum(P_charge) - sum(P_discharge))*dt < 1e-6*max(1, sum(P_discharge)*dt), ...
+    'Battery charging and discharging energy differ: battery not cyclic.');
+assert(refilled_pass1, ...
+    'Battery never fully refilled in the first pass: cyclic state not guaranteed.');
+
+assert(all(e_kWh_kg(on) >= e_grid(1) - 1e-6 & e_kWh_kg(on) <= e_grid(end) + 1e-6), ...
+    'Energy per kg outside the efficiency curve.');
+
+%% 9. FINAL OPTIMALITY CHECK FOR THE FINAL HYDROGEN PROFILE
+
+[~, ~, S_opt_final] = lp_storage(g, [], Dmin, Dmax, Rmax, options);
+tank_gap_t = (S - S_opt_final)/1000;
+
+%% 9b. AGEING OF THE 47 MODULES UNDER THE EMS (ONE-WAY, H4)
+% Same EMS, now with each module ageing: Schofield Eq. 28 at its own j + mu_sd per
+% on-to-off transition; replaced at 1 V at the end of the year. Wear balancing now uses
+% the real degradation of each module.
+
+a8 = run_ems(P_EL_alloc, ems_cfg, true, mu_sd);   % CASE 8
+g_aged = a8.g;                           % hydrogen of the ageing modules, kg/h
+op_V_mod = a8.op_V;                      % operating ageing of each module, V
+sd_V_mod = a8.sd_V;                      % shutdown ageing of each module, V
+tot_V_mod = op_V_mod + sd_V_mod;
+
+% Checks
+assert(a8.max_err < 1e-3, 'Module current from the table does not reproduce the power (%.2e MW).', a8.max_err);
+assert(all(isfinite(g_aged)) && all(g_aged >= 0) && sum(g_aged) <= sum(g) + 1e-6, ...
+    'Aged hydrogen negative, not finite or above the new-module hydrogen.');
+assert(abs(sum(tot_V_mod) - sum(a8.op_hour) - mu_sd*sum(a8.sd_count)/1e6) < 1e-6, ...
+    'Module ageing does not add up (operation + shutdowns).');
+assert(sum(a8.cross_year) == sum(a8.repl) + nnz(a8.due_after_sim), ...
+    'Threshold crossings do not match executed + pending replacements.');
+assert(sum(a8.forced_mod) == sum(a8.forced), 'Forced shutdown counts inconsistent.');
+assert(a8.short_off == 0, 'Minimum OFF time violated in the ageing run.');
+assert(max(abs(P_EL_alloc - a8.P_used - a8.P_locked_cut - a8.P_unused)) < 1e-6, ...
+    'Ageing-run power accounting is inconsistent (allocated = used + locked cut + unused).');
+assert(all(M >= -1e-6) && abs(M(end) - M_start - H2_imbalance_kg) < 1e-3, ...
+    'Final storage trajectory inconsistent with the final hydrogen balance.');
+
+% Fixed-schedule feasibility check (as Cases 6-7): aged hydrogen, same tank, same HBR schedule
+M8 = zeros(N,1);  H2_short = zeros(N,1);  H2_vent = zeros(N,1);
+M_now = M_start;
+for t = 1:N
+    M_now = M_now + (g_aged(t) - d(t))*dt;
+    if M_now < 0
+        H2_short(t) = -M_now;  M_now = 0;
+    elseif M_now > S
+        H2_vent(t) = M_now - S;  M_now = S;
+    end
+    M8(t) = M_now;
+end
+k_short = find(H2_short > 1, 1, 'first');   % first hour with a real shortfall (> 1 kg)
+
+% Table of the 47 modules
+modules = table((1:N_mod)', a8.hours', a8.shutdowns' - a8.forced_mod', a8.forced_mod', ...
+    op_V_mod', sd_V_mod', tot_V_mod', 100*sd_V_mod'./max(tot_V_mod', eps), a8.repl', a8.V_end', ...
+    'VariableNames', {'Module','Hours_on','Shutdowns_EMS','Shutdowns_forced_by_ageing', ...
+    'Cumulative_operating_ageing_V','Cumulative_shutdown_ageing_V','Cumulative_ageing_position_V', ...
+    'Shutdown_share_pct','Replacements_executed','V_deg_installed_module_end_V'});
+
+%% 9c. CONTRIBUTION OF EACH EMS FEATURE (same plant power, one feature added at a time)
+cfgA = ems_cfg; cfgA.T_on = 0; cfgA.T_off = 0; cfgA.balance = false; cfgA.share = false;  % Case 7 rule
+cfgB = cfgA; cfgB.T_on = ems_cfg.T_on; cfgB.T_off = ems_cfg.T_off;                        % + min ON/OFF
+cfgC = cfgB; cfgC.balance = true;                                                          % + wear balancing
+cfgs = {cfgA, cfgB, cfgC, ems_cfg};
+names = {'A: fixed order (Case 7 rule)'; 'B: + min ON 3 h / OFF 2 h'; ...
+         'C: + wear balancing'; 'D: + operating window 1.0-1.4 A/cm2 (full EMS, Case 8)'};
+feat_tab = zeros(4, 15);
+for q = 1:4
+    if q == 4
+        fq = f8;  aq = a8;
+    else
+        fq = run_ems(P_EL_alloc, cfgs{q}, false, 0);
+        aq = run_ems(P_EL_alloc, cfgs{q}, true, mu_sd);
+    end
+    totq = aq.op_V + aq.sd_V;
+    feat_tab(q,:) = [sum(fq.g)*dt/1e6, 1000*sum(fq.P_used)/sum(fq.g), fq.mean_j, ...
+        sum(aq.shutdowns), max(aq.shutdowns), sum(aq.op_V), sum(aq.sd_V), sum(totq), ...
+        min(totq), max(totq), sum(aq.repl), nnz(aq.due_after_sim), sum(aq.g)*dt/1e6, ...
+        100*(1 - sum(aq.g)/sum(fq.g)), sum(P_EL_alloc - fq.P_used)*dt/1000];
+end
+features = array2table(feat_tab, 'VariableNames', {'H2_new_kt','kWh_per_kg_new','Mean_j_A_cm2', ...
+    'Module_shutdowns','Max_shutdowns_one_module','Operating_ageing_V','Shutdown_ageing_V', ...
+    'Total_ageing_V','Min_module_ageing_V','Max_module_ageing_V','Replacements_executed', ...
+    'Due_after_simulation','H2_aged_kt','H2_loss_pct','Power_not_used_by_EMS_GWh'});
+features = addvars(features, names, 'Before', 1, 'NewVariableNames', 'Variant');
+
+%% 9d. SENSITIVITY TO THE SHUTDOWN PENALTY (full EMS, published values)
+mu_list = [0 20 100 230];                % uV per shutdown (Elizetxea-Navarro et al. 2026)
+sens_tab = zeros(numel(mu_list), 8);
+for q = 1:numel(mu_list)
+    if mu_list(q) == mu_sd
+        aq = a8;
+    else
+        aq = run_ems(P_EL_alloc, ems_cfg, true, mu_list(q));
+    end
+    sdq = sum(aq.sd_V);  opq = sum(aq.op_V);
+    sens_tab(q,:) = [mu_list(q), sum(aq.shutdowns), opq, sdq, 100*sdq/(opq + sdq), ...
+        sum(aq.repl), max(aq.op_V + aq.sd_V), 100*(1 - sum(aq.g)/sum(g))];
+end
+sensitivity = array2table(sens_tab, 'VariableNames', {'mu_sd_uV','Module_shutdowns', ...
+    'Operating_ageing_V_all_modules','Shutdown_ageing_V_all_modules','Shutdown_share_pct', ...
+    'Replacements_executed','Max_module_ageing_V','H2_loss_pct'});
+
+%% 10. COMPARISON WITH CASE 7 (FIXED ORDER) AND YEARLY SUMMARY
+
+% Case 7 results (fixed-order staging), from the Case 7 MATLAB run
+case7.H2_new_kt = 468.900;   case7.kWh_kg = 58.527;    case7.NH3_kt_yr = 260.499;
+case7.S_t = 1214.836;        case7.C_B_MWh = 264.787;  case7.curt_GWh = 0.022;
+case7.mean_j = 1.8928;       case7.sd_mean = 1891.4;   case7.sd_max = 4294;   case7.forced = 16;
+case7.V_mean = 2.4667;       case7.V_max = 5.9546;     case7.V_min = 0;       case7.sd_share = 7.6677;
+case7.total_V = 115.93;      case7.repl = 76;          case7.due = 15;
+case7.H2_aged_kt = 378.43;   case7.loss_pct = 19.295;  case7.short_kt = 90.472;
+% Case 7 per-module results (from the Case 7 MATLAB run, module table), for the comparison figure
+case7.hours_mod = [83759 82437 80811 79043 77053 75067 73022 70887 68696 66420 64164 61914 59697 57377 54874 ...
+    52191 49080 45085 40216 34413 21630 16826 14603 12781 11209 9938 8757 7715 6851 6104 5431 4805 4236 ...
+    3707 3200 2723 2248 1772 1349 1006 743 501 287 123 36 0 0];
+case7.sd_mod = [870 1178 1498 1787 2138 2430 2725 2984 3248 3479 3687 3850 3945 4087 4185 4236 4249 4294 ...
+    4204 3947 3145 2576 2296 2064 1845 1695 1546 1416 1264 1171 1074 956 875 782 686 595 507 423 322 225 ...
+    172 119 73 35 12 0 0];
+case7.V_mod = [5.9546 5.9395 5.9075 5.8595 5.7995 5.7304 5.6542 5.5686 5.4771 5.3756 5.2713 5.1611 5.0442 ...
+    4.5404 4.418 4.2802 4.1121 3.8911 3.5985 3.0415 2.0157 1.6328 1.4248 1.2308 1.0596 0.97055 0.8835 ...
+    0.80332 0.73013 0.66785 0.60861 0.54918 0.49588 0.44302 0.39017 0.33867 0.28602 0.2317 0.17945 ...
+    0.13437 0.10094 0.069115 0.040426 0.017792 0.0053979 0 0];
+
+
+j_run = f8.mean_j;
+rows = {'Hydrogen, new modules, 10 years (kt)'; 'Energy per kg H2, new (kWh/kg)'; ...
+    'Ammonia of the plant schedule (kt/yr)'; 'Hydrogen storage (t)'; 'Battery (MWh)'; ...
+    'Curtailed (GWh)'; 'Mean current density when running (A/cm2)'; ...
+    'Shutdowns per module, mean'; 'Shutdowns per module, max'; 'Shutdowns forced by ageing, all modules'; ...
+    'Total ageing, all modules (V)'; 'Cumulative ageing per module position, mean (V)'; 'Cumulative ageing per module position, max (V)'; ...
+    'Cumulative ageing per module position, min (V)'; 'Shutdown share of the ageing (%)'; ...
+    'Module replacements executed, 10 years'; 'Modules due after the simulation'; ...
+    'Module lifetimes used (total ageing / 1 V)'; ...
+    'Hydrogen of the ageing electrolyzer (kt)'; 'Hydrogen loss from ageing (%)'; ...
+    'H2 shortfall, fixed HBR schedule (kt)'};
+c7 = [case7.H2_new_kt; case7.kWh_kg; case7.NH3_kt_yr; case7.S_t; case7.C_B_MWh; case7.curt_GWh; ...
+    case7.mean_j; case7.sd_mean; case7.sd_max; case7.forced; case7.total_V; case7.V_mean; case7.V_max; ...
+    case7.V_min; case7.sd_share; case7.repl; case7.due; case7.total_V/V_deg_max; case7.H2_aged_kt; case7.loss_pct; case7.short_kt];
+c8 = [sum(g)*dt/1e6; 1000*sum(P_EL)/sum(g); sum(NH3_rate)*dt/1e6/n_years; S/1000; C_B; ...
+    sum(P_curtailed)*dt/1000; j_run; mean(a8.shutdowns); max(a8.shutdowns); sum(a8.forced); ...
+    sum(tot_V_mod); mean(tot_V_mod); max(tot_V_mod); min(tot_V_mod); 100*sum(sd_V_mod)/sum(tot_V_mod); ...
+    sum(a8.repl); nnz(a8.due_after_sim); sum(tot_V_mod)/V_deg_max; sum(g_aged)*dt/1e6; 100*(1 - sum(g_aged)/sum(g)); sum(H2_short)*dt/1e6];
+chg = 100*(c8./c7 - 1);  chg(c7 == 0) = NaN;     % no % change from a zero baseline
+comparison = table(rows, c7, c8, chg, 'VariableNames', ...
+    {'Quantity','Case7_fixed_order','Case8_EMS','Change_pct'});
+
+yr_tab = zeros(n_years, 16);
+for i = 1:n_years
+    k = (year_col == years_sim(i));
+    yr_tab(i,:) = [years_sim(i), ...
+        sum(P_RES(k))*dt/1000, ...                % renewable energy, GWh
+        sum(g(k))*dt/1e6, ...                     % H2, new modules, kt
+        1000*sum(P_EL(k))/sum(g(k)), ...          % energy per kg, new modules, kWh/kg
+        sum(NH3_rate(k))*dt/1e6, ...              % NH3 of the plant schedule, kt
+        sum(P_curtailed(k))*dt/1000, ...          % curtailed, GWh
+        mean(n_on(k & on)), ...                   % mean number of modules running
+        sum(a8.sd_count(k)) - sum(a8.forced(k)), ...   % module shutdowns decided by the EMS
+        sum(a8.forced(k)), ...                    % module shutdowns forced by ageing
+        sum(a8.op_hour(k)), ...                   % operating ageing, all modules, V
+        mu_sd*sum(a8.sd_count(k))/1e6, ...        % shutdown ageing, all modules, V
+        a8.cross_year(i), ...                     % modules reaching 1 V this year
+        a8.repl_year(i), ...                      % replacements executed (installed 1 January of this year)
+        sum(g_aged(k))*dt/1e6, ...                % H2 of the ageing modules, kt
+        100*(1 - sum(g_aged(k))/sum(g(k))), ...   % hydrogen loss, %
+        sum(H2_short(k))*dt/1e6];                 % H2 the HBR schedule cannot get, kt
+end
+yearly = array2table(yr_tab, 'VariableNames', {'Year','RES_GWh','H2_new_kt','Avg_kWh_per_kg', ...
+    'NH3_scheduled_kt','Curtailed_GWh','Mean_modules_on','Module_shutdowns_EMS', ...
+    'Module_shutdowns_forced','Operating_ageing_V_all','Shutdown_ageing_V_all', ...
+    'Modules_reaching_1V','Replacements_executed','H2_aged_kt','H2_loss_pct','H2_shortfall_kt'});
+
+%% 11. DISPLAY RESULTS
+
+fprintf('\n=============================================\n');
+fprintf(' CASE 8 - DEGRADATION-AWARE EMS, 47 MODULES - 2014-2023 - BAT\n');
+fprintf('=============================================\n');
+fprintf('--- PLANT WITH 47 NEW MODULES UNDER THE EMS (re-solved as in Case 7) ---\n');
+fprintf('Renewable energy, 10 years     = %.3f GWh\n', sum(P_RES)*dt/1000);
+fprintf('Electrolyzer energy, 10 years  = %.3f GWh\n', sum(P_EL)*dt/1000);
+fprintf('Hydrogen generation, 10 years  = %.3f kt\n', sum(g)*dt/1e6);
+fprintf('Average energy per kg          = %.3f kWh/kg (range %.2f - %.2f)\n', ...
+    1000*sum(P_EL)/sum(g), min(e_kWh_kg(on)), max(e_kWh_kg(on)));
+fprintf('Electrolyzer on                = %d hours of %d; modules running: mean %.1f, max %d\n', ...
+    nnz(on), N, mean(n_on(on)), max(n_on));
+fprintf('Mean current density when running = %.2f A/cm2 (operating window %.1f-%.1f A/cm2)\n', j_run, ems_cfg.j_low, ems_cfg.j_high);
+fprintf('Min ON/OFF overridden by physics = %d module-hours; power not usable (modules locked off) = %.3f GWh\n', ...
+    f8.overrides, sum(P_cut)*dt/1000);
+fprintf('Required hydrogen storage      = %.3f tonnes\n', S/1000);
+fprintf('Minimum tank for final H2 profile = %.3f t (gap %.3f t)\n', S_opt_final/1000, tank_gap_t);
+fprintf('H2 imbalance over 10 years     = %.3f kg -> storage APPROXIMATELY cyclic: ends %.3f t from its start (%.3f %% of the tank)\n', ...
+    H2_imbalance_kg, H2_imbalance_kg/1000, 100*abs(H2_imbalance_kg)/S);
+fprintf('Battery capacity               = %.3f MWh (max discharge %.3f MW; both sizing outputs, G6)\n', C_B, max(P_discharge));
+fprintf('Ammonia, 10 years              = %.3f kt (%.3f kt/yr)\n', sum(NH3_rate)*dt/1e6, sum(NH3_rate)*dt/1e6/n_years);
+fprintf('Total curtailed renewable energy = %.3f GWh\n', sum(P_curtailed)*dt/1000);
+
+fprintf('\n--- AGEING OF THE 47 MODULES UNDER THE EMS (operation + %.0f uV per shutdown) ---\n', mu_sd);
+fprintf('Module shutdowns, 10 years     = %d (mean %.0f per module, max %d)\n', ...
+    sum(a8.shutdowns), mean(a8.shutdowns), max(a8.shutdowns));
+fprintf('  decided by the EMS           = %d\n', sum(a8.shutdowns) - sum(a8.forced));
+fprintf('  forced by ageing (below its aged minimum) = %d\n', sum(a8.forced));
+fprintf('  (replacement-related shutdowns are NOT counted or charged: assumption G3/E3)\n');
+fprintf('Cumulative ageing per module position (all modules installed there) = mean %.2f V, max %.2f V, min %.2f V\n', ...
+    mean(tot_V_mod), max(tot_V_mod), min(tot_V_mod));
+fprintf('Total ageing, all modules      = %.1f V (operation %.1f V + shutdowns %.1f V, %.1f %%)\n', ...
+    sum(tot_V_mod), sum(op_V_mod), sum(sd_V_mod), 100*sum(sd_V_mod)/sum(tot_V_mod));
+fprintf('Modules reaching 1 V in 10 years = %d; replacements executed inside the simulation = %d;\n', ...
+    sum(a8.cross_year), sum(a8.repl));
+fprintf('  due after the simulation (1 V reached in 2023) = %d\n', nnz(a8.due_after_sim));
+fprintf('Module lifetimes used          = %.1f (total ageing / 1 V; the long-run replacement need)\n', sum(tot_V_mod)/V_deg_max);
+fprintf('Hydrogen of the ageing modules = %.1f kt (loss %.1f %%)\n', sum(g_aged)*dt/1e6, 100*(1 - sum(g_aged)/sum(g)));
+fprintf('Power not used by the ageing electrolyzer = %.3f GWh: modules locked off (min OFF) %.3f GWh + aged modules (after re-sharing) %.3f GWh\n', ...
+    sum(a8.P_locked_cut + a8.P_unused)*dt/1000, sum(a8.P_locked_cut)*dt/1000, sum(a8.P_unused)*dt/1000);
+fprintf('NOTE: mu_sd is a published sensitivity assumption (Elizetxea-Navarro et al. 2026), not validated for this stack.\n');
+
+fprintf('\n--- FIXED-SCHEDULE FEASIBILITY CHECK (aged hydrogen, same %.0f t tank, HBR not re-scheduled) ---\n', S/1000);
+if isempty(k_short)
+    fprintf('The tank never runs empty: the schedule can be met.\n');
+else
+    fprintf('The tank first runs empty on %s.\n', char(t_stamp(k_short)));
+    fprintf('Hydrogen the schedule asks for but cannot get = %.1f kt over 10 years (%.1f %% of the demand)\n', ...
+        sum(H2_short)*dt/1e6, 100*sum(H2_short)/sum(d));
+    fprintf('NH3-equivalent of the shortfall = %.1f kt/yr (scheduled %.1f kt/yr)\n', ...
+        sum(H2_short)*NH3_per_H2*dt/1e6/n_years, sum(NH3_rate)*dt/1e6/n_years);
+end
+
+fprintf('\n--- CASE 7 (FIXED ORDER) vs CASE 8 (EMS) ---\n');
+disp(comparison);
+fprintf('\nContribution of each EMS feature (same plant power, %.0f uV per shutdown):\n', mu_sd);
+fprintf('(all four use the Case 8 electricity allocation, so A is the fixed-order rule under that\n');
+fprintf(' allocation, not the full Case 7 plant; the table isolates the module-management effects)\n');
+disp(features);
+fprintf('\nThe 47 modules under the EMS:\n');
+disp(modules);
+fprintf('\nSensitivity to the shutdown penalty (full EMS):\n');
+disp(sensitivity);
+fprintf('\nYearly summary:\n');
+disp(yearly);
+
+%% 12. PLOTS
+
+figure('Name','Case 8 - operation 2014-2023', 'Color','w');
+subplot(3,1,1);
+plot(t_stamp, P_RES, 'b'); hold on;
+plot(t_stamp, P_EL, 'Color',[0.85 0.4 0.1]);
+ylabel('MW'); legend('Wind + PV','Electrolyzer (EMS)');
+title('Case 8 - operation'); grid on;
+subplot(3,1,2);
+plot(t_stamp, M/1000, 'Color',[0.6 0.6 0.6]); hold on;
+plot(t_stamp, M8/1000, 'b'); yline(S/1000, 'r:');
+ylabel('H_2 stored (t)'); legend('New modules (plant schedule)','Ageing modules, same HBR schedule (feasibility check)'); grid on;
+subplot(3,1,3);
+plot(t_stamp, E, 'Color',[0.5 0.2 0.7]); hold on; yline(C_B, 'r:');
+ylabel('Battery (MWh)'); xlabel('Time'); grid on;
+
+figure('Name','Case 8 - EMS staging', 'Color','w');
+wk = find(t_stamp >= datetime(2014,7,1) & t_stamp < datetime(2014,7,8));
+subplot(2,1,1);
+yyaxis left; plot(t_stamp(wk), P_EL(wk), 'LineWidth', 1.2); ylabel('Electrolyzer (MW)');
+yyaxis right; stairs(t_stamp(wk), n_on(wk), 'LineWidth', 1.2); ylabel('Modules running');
+title('One week (1-7 July 2014): modules chosen by the EMS'); grid on;
+subplot(2,1,2);
+histogram(n_on(on), 0.5:1:N_mod+0.5, 'FaceColor',[0.85 0.4 0.1]);
+xlabel('Modules running'); ylabel('Hours (10 years)'); title('How many modules run'); grid on;
+
+figure('Name','Case 8 - the 47 modules', 'Color','w');
+subplot(3,1,1);
+bar(1:N_mod, a8.hours, 'FaceColor',[0.2 0.5 0.8]);
+ylabel('Hours on'); title('Running hours of each module (10 years)'); grid on;
+subplot(3,1,2);
+bar(1:N_mod, a8.shutdowns, 'FaceColor',[0.3 0.3 0.3]);
+ylabel('Shutdowns'); title('Shutdowns of each module'); grid on;
+subplot(3,1,3);
+bar(1:N_mod, [op_V_mod', sd_V_mod'], 'stacked');
+ylabel('Ageing (V)'); xlabel('Module'); legend('Operation','Shutdowns', 'Location','southoutside', 'Orientation','horizontal');
+title('Ageing of each module over 10 years (replaced at every 1 V)'); grid on;
+
+figure('Name','Case 8 - degradation of selected modules', 'Color','w');
+sel = [1 10 20 30 40];
+plot(t_stamp, a8.V_hist(:, sel)); hold on;
+yline(V_deg_max, 'k--', 'Replacement at 1 V', 'LabelHorizontalAlignment','left');
+legend(compose('Module %d', sel), 'Location','eastoutside');
+ylabel('V_{deg} (V)'); xlabel('Time'); title('Degradation voltage of selected modules'); grid on;
+
+figure('Name','Case 8 - contribution of each EMS feature', 'Color','w');
+lbl = {'A','B','C','D'};
+subplot(1,3,1);
+bar(categorical(lbl), [features.Operating_ageing_V, features.Shutdown_ageing_V], 'stacked');
+ylabel('Total ageing, all modules (V)'); legend('Operation','Shutdowns', 'Location','southoutside');
+title('Total ageing'); grid on;
+subplot(1,3,2);
+bar(categorical(lbl), features.Module_shutdowns, 'FaceColor',[0.3 0.3 0.3]);
+ylabel('Module shutdowns'); title('Shutdowns'); grid on;
+subplot(1,3,3);
+bar(categorical(lbl), [features.Min_module_ageing_V, features.Max_module_ageing_V]);
+ylabel('Ageing of one module (V)'); legend('Least aged','Most aged', 'Location','southoutside');
+title('Spread between modules'); grid on;
+sgtitle('A: fixed order | B: + min ON/OFF | C: + wear balancing | D: + operating window (Case 8)');
+
+figure('Name','Case 8 - effect on the plant', 'Color','w');
+subplot(1,2,1);
+bar(years_sim, [yearly.H2_new_kt, yearly.H2_aged_kt]);
+ylabel('H_2 (kt)'); legend('New modules','Ageing modules', 'Location','southoutside', 'Orientation','horizontal');
+title('Hydrogen per year'); grid on;
+subplot(1,2,2);
+bar(years_sim, [yearly.Modules_reaching_1V, yearly.Replacements_executed]);
+legend('Reaching 1 V (this year)','Replaced (installed 1 January of this year)', 'Location','southoutside');
+ylabel('Modules'); title('Modules reaching 1 V and replacements'); grid on;
+
+figure('Name','Case 7 vs Case 8', 'Color','w');
+c78 = [0.55 0.55 0.55; 0.2 0.5 0.8];                       % Case 7 grey, Case 8 blue
+kpi = {'Hydrogen (kt)', [case7.H2_new_kt, sum(g)*dt/1e6]; ...
+       'Ammonia (kt/yr)', [case7.NH3_kt_yr, sum(NH3_rate)*dt/1e6/n_years]; ...
+       'Energy per kg H_2 (kWh/kg)', [case7.kWh_kg, 1000*sum(P_EL)/sum(g)]; ...
+       'Total ageing, all modules (V)', [case7.total_V, sum(tot_V_mod)]; ...
+       'Modules reaching 1 V', [case7.repl + case7.due, sum(a8.cross_year)]; ...
+       'Hydrogen of the ageing modules (kt)', [case7.H2_aged_kt, sum(g_aged)*dt/1e6]};
+for q = 1:6
+    subplot(3,3,q);
+    b = bar(1:2, kpi{q,2}, 'FaceColor','flat');
+    b.CData = c78;
+    xticks(1:2); xticklabels({'Case 7','Case 8'});
+    text(1:2, kpi{q,2}, compose('%.1f', kpi{q,2}), 'HorizontalAlignment','center', ...
+        'VerticalAlignment','bottom');
+    ylim([0, 1.2*max(kpi{q,2})]);
+    title(kpi{q,1}); grid on;
+end
+subplot(3,3,7);
+bar(1:N_mod, [case7.hours_mod', a8.hours'], 'grouped'); colororder(gca, c78);
+ylabel('Hours on'); xlabel('Module'); title('Running hours per module'); grid on;
+subplot(3,3,8);
+bar(1:N_mod, [case7.sd_mod', a8.shutdowns'], 'grouped'); colororder(gca, c78);
+ylabel('Shutdowns'); xlabel('Module'); title('Shutdowns per module'); grid on;
+subplot(3,3,9);
+bar(1:N_mod, [case7.V_mod', tot_V_mod'], 'grouped'); colororder(gca, c78); hold on;
+yline([1 2], 'k:');
+ylabel('Cumulative ageing (V)'); xlabel('Module'); title('Ageing per module position'); grid on;
+legend('Case 7 (fixed order)','Case 8 (EMS)', 'Location','northeast');
+sgtitle('Case 7 (fixed order) vs Case 8 (degradation-aware EMS)');
+
+%% 13. EXPORT RESULTS
+
+hourly_results = table( ...
+    (1:N)', data(:,1), data(:,2), data(:,3), hour_of_day, P_RES, P_EL_alloc, P_EL, n_on, P_per_mod, ...
+    g, g_aged, P_aux, P_charge, P_discharge, E, P_curtailed, d, M/1000, M8/1000, H2_short, ...
+    a8.sd_count, a8.forced, a8.P_locked_cut, a8.P_unused, ...
+    'VariableNames',{'Hour','Year','Month','Day','Hour_LST','RES_MW','Electrolyzer_allocated_MW', ...
+    'Electrolyzer_MW','Modules_on','MW_per_module','H2_new_kg_h','H2_aged_kg_h','ASU_HBR_demand_MW', ...
+    'Battery_charge_MW','Battery_discharge_MW','Battery_MWh','Curtailed_MW','H2_demand_kg_h', ...
+    'H2_storage_tonnes','H2_storage_aged_tonnes','H2_shortfall_kg_h','Module_shutdowns','Forced_by_ageing', ...
+    'Power_locked_off_MW','Power_unused_aged_modules_MW'});
+
+writetable(hourly_results, 'case8_ems_2014_2023_hourly.csv');
+writetable(yearly, 'case8_ems_2014_2023_yearly.csv');
+writetable(modules, 'case8_modules_table.csv');
+writetable(comparison, 'case8_vs_case7.csv');
+writetable(features, 'case8_ems_feature_contributions.csv');
+writetable(sensitivity, 'case8_shutdown_penalty_sensitivity.csv');
+
+fprintf('\nHourly and yearly results exported successfully.\n');
+fprintf('Simulation completed.\n');
+
+
+%% ================================================================
+%  LOCAL FUNCTIONS
+%% ================================================================
+
+function g = ems_h2(run_ems, P_EL, cfg)
+% Hydrogen (kg/h) of the NEW modules operated by the EMS (used in the plant solve)
+o = run_ems(P_EL, cfg, false, 0);
+g = o.g;
+end
+
+
+function o = ems_modules(P_EL, year_col, years_sim, P_mod_curve, B_mod, j_grid, N_cell, m_cell, F_j, ...
+                         cfg, ageing, mu_sd, V_max, dt, N_mod)
+% EMS for the 47 modules, hour by hour (H1-H3), with or without ageing.
+%  How many: operating window j_low-j_high (start above j_high, stop below j_low) or
+%            ceil(P / P_mod,rated) (fixed order), kept within: must-run modules (min ON), locked modules (min OFF),
+%            at most floor(P / P_mod,min) modules (each needs its minimum), at least
+%            ceil(P / P_mod,rated) (else the rest of the power cannot be used).
+%  Which:    start least-aged first, stop most-aged first (wear balancing), or the fixed
+%            order 1..47 (start lowest index, stop highest index).
+%  Ageing (if on): Eq. 28 at each module's own j + mu_sd per on-to-off transition;
+%            replacement at V_max at the end of the year (new module starts off).
+N = numel(P_EL);
+P_mod_rated = P_mod_curve(end);  P_mod_min = P_mod_curve(1);
+on = false(1,N_mod); t_in = inf(1,N_mod); V = zeros(1,N_mod); due = false(1,N_mod);
+yi = year_col - years_sim(1) + 1;
+o.g = zeros(N,1); o.P_used = zeros(N,1); o.n_on = zeros(N,1);
+o.sd_count = zeros(N,1); o.op_hour = zeros(N,1); o.forced = zeros(N,1);
+o.forced_hours = zeros(1,N_mod); o.forced_mod = zeros(1,N_mod);
+o.hours = zeros(1,N_mod); o.shutdowns = zeros(1,N_mod); o.op_V = zeros(1,N_mod);
+o.repl = zeros(1,N_mod); o.repl_year = zeros(numel(years_sim),1); o.cross_year = zeros(numel(years_sim),1);
+o.overrides = 0; o.short_on = 0; o.short_off = 0; o.j_sum = 0; o.j_n = 0; o.max_err = 0;
+o.P_unused = zeros(N,1);                         % power the aged modules could not take
+o.P_locked_cut = zeros(N,1);                     % power not usable because modules were locked off (min OFF)
+if ageing
+    o.V_hist = zeros(N, N_mod, 'single');
+end
+for t = 1:N
+    if ageing && t > 1 && year_col(t) ~= year_col(t-1) && any(due)
+        o.repl(due) = o.repl(due) + 1;                 % new module from 1 January
+        o.repl_year(yi(t)) = nnz(due);
+        V(due) = 0; on(due) = false; t_in(due) = inf; due(:) = false;
+    end
+    P = P_EL(t);
+    prev = on;
+    must = on & (t_in < cfg.T_on);                     % started less than T_on hours ago
+    locked = ~on & (t_in < cfg.T_off);                 % stopped less than T_off hours ago
+    % --- HOW MANY modules
+    if P <= 1e-9
+        n = 0;  P = 0;
+        o.overrides = o.overrides + nnz(must);         % no power: must-run modules stop anyway
+    else
+        n_lo = ceil(P/P_mod_rated - 1e-9);
+        n_hi = max(1, min(N_mod, floor(P/P_mod_min + 1e-9)));
+        if cfg.share                                           % operating window (H1)
+            n_need = ceil(P/cfg.P_high - 1e-9);                % start above j_high
+            n_keep = min(nnz(on), floor(P/cfg.P_low + 1e-9));  % stop below j_low
+            n_tg = min(N_mod, max(n_need, n_keep));
+        else
+            n_tg = n_lo;                                       % fixed-order rule (Case 7)
+        end
+        n = max(n_tg, nnz(must));                              % min ON (H2)
+        n = min(n, N_mod - nnz(locked));                       % min OFF (H2)
+        if n > n_hi
+            o.overrides = o.overrides + (n - n_hi);            % too little power for all must-run
+            n = n_hi;
+        end
+        if n < n_lo
+            o.P_locked_cut(t) = P - n*P_mod_rated;             % locked modules: rest not usable
+            P = n*P_mod_rated;
+        end
+    end
+    % --- WHICH modules
+    cur = find(on);
+    if n > numel(cur)
+        cand = find(~on & ~locked);
+        if cfg.balance
+            [~, ord] = sortrows([V(cand)' o.hours(cand)']);    % least aged first (H3)
+        else
+            ord = (1:numel(cand))';                            % fixed order
+        end
+        on(cand(ord(1:n - numel(cur)))) = true;
+    elseif n < numel(cur)
+        k = numel(cur) - n;
+        free = find(on & ~must);
+        if cfg.balance
+            [~, ord] = sortrows([-V(free)' -o.hours(free)']);  % most aged first (H3)
+        else
+            ord = (numel(free):-1:1)';                         % highest index first
+        end
+        stop = free(ord(1:min(k, numel(free))));
+        if numel(stop) < k                                     % override: stop must-run modules too
+            mr = find(on & must);
+            [~, ord2] = sort(V(mr), 'descend');
+            stop = [stop, mr(ord2(1:k - numel(stop)))];
+        end
+        on(stop) = false;
+    end
+    % --- RUN (and age) the chosen modules
+    runs = on;
+    kk = find(on);
+    if n > 0
+        % A module whose aged minimum is above its share cannot run (H4). It is removed
+        % (most aged first) and the power is RE-SHARED among the remaining modules; this
+        % repeats until every remaining module can run. If they cannot take all the power
+        % (electrical limit P_mod,rated each), the rest is reported as not used.
+        p = P/numel(kk);
+        while ~isempty(kk) && any(p < P_mod_min + B_mod(1)*V(kk) - 1e-12)
+            [~, iw] = max(V(kk));                              % most aged module
+            kk(iw) = [];
+            if ~isempty(kk), p = P/numel(kk); end
+        end
+        bad = setdiff(find(on), kk);
+        if ~isempty(bad)
+            runs(bad) = false;
+            o.forced_hours(bad) = o.forced_hours(bad) + 1;
+            fb = bad(prev(bad));
+            o.forced_mod(fb) = o.forced_mod(fb) + 1;
+            o.forced(t) = numel(fb);
+        end
+        if isempty(kk)
+            o.P_unused(t) = P;  P = 0;                         % no module can run
+        elseif p > P_mod_rated
+            % 19.85 MW per module is the ELECTRICAL limit (rectifier rating, same as the
+            % 933 MW limit of F2 in Case 6 and G1 in Case 7): an aged module at this power
+            % runs below 2 A/cm2, it does not draw more power than its rating.
+            o.P_unused(t) = P - numel(kk)*P_mod_rated;         % remaining modules full
+            P = numel(kk)*P_mod_rated;  p = P_mod_rated;
+        end
+    end
+    o.P_used(t) = P;  o.n_on(t) = numel(kk);                   % ACTUAL power and modules running
+    if n > 0
+        if ~isempty(kk)
+            assert(all(p <= P_mod_curve(end) + B_mod(end)*V(kk) + 1e-9), ...
+                'Module power above the aged maximum at hour %d.', t);
+            assert(p <= P_mod_rated + 1e-9, 'Module power above its electrical rating at hour %d.', t);
+            j = F_j(V(kk)', p*ones(numel(kk),1))';
+            assert(all(j >= j_grid(1) - 1e-6 & j <= j_grid(end) + 1e-6), ...
+                'Module current outside [j_min, j_max] at hour %d.', t);
+            j = min(max(j, j_grid(1)), j_grid(end));          % rounding only
+            P_back = interp1(j_grid, P_mod_curve, j) + interp1(j_grid, B_mod, j).*V(kk);
+            o.max_err = max(o.max_err, max(abs(P_back - p)));
+            o.g(t) = N_cell*sum(m_cell(j));                    % kg H2/h
+            o.hours(kk) = o.hours(kk) + 1;
+            o.j_sum = o.j_sum + sum(j);  o.j_n = o.j_n + numel(j);
+            if ageing
+                r = 30*max(1, j.^2);                           % Schofield Eq. 28, uV/h
+                V(kk) = V(kk) + 1e-6*r*dt;
+                o.op_V(kk) = o.op_V(kk) + 1e-6*r*dt;
+                o.op_hour(t) = 1e-6*sum(r)*dt;
+            end
+        end
+    end
+    % --- shutdowns, min ON/OFF bookkeeping
+    stopped = prev & ~runs;  started = ~prev & runs;
+    o.short_on = o.short_on + nnz(stopped & t_in < cfg.T_on);
+    o.short_off = o.short_off + nnz(started & t_in < cfg.T_off);
+    if ageing
+        V(stopped) = V(stopped) + 1e-6*mu_sd;
+    end
+    o.shutdowns(stopped) = o.shutdowns(stopped) + 1;
+    o.sd_count(t) = nnz(stopped);
+    changed = runs ~= prev;
+    t_in(changed) = 1;  t_in(~changed) = t_in(~changed) + 1;
+    on = runs;
+    if ageing
+        newly = ~due & V >= V_max;
+        o.cross_year(yi(t)) = o.cross_year(yi(t)) + nnz(newly);
+        due = due | newly;
+        o.V_hist(t,:) = V;
+    end
+end
+o.sd_V = mu_sd*o.shutdowns/1e6;
+o.V_end = V;
+o.due_after_sim = due;
+o.mean_j = o.j_sum/max(o.j_n, 1);
+end
+
+function V = cell_voltage(j, T, c)
+% Schofield et al. cell voltage (undegraded): V_oc + V_act + V_ohm
+Vrev = (c.dH - T*c.dS)/(2*c.F);
+Voc = Vrev + c.R*T/(2*c.F)*log((c.P_H2/c.P0)*sqrt(c.P_O2/c.P0));
+i0an  = c.gam_an *c.i0ref_an *exp(-c.Ea_an /c.R*(1/T - 1/c.Tref));
+i0cat = c.gam_cat*c.i0ref_cat*exp(-c.Ea_cat/c.R*(1/T - 1/c.Tref));
+Vact = c.R*T/(c.alpha_an*c.F)*asinh(j./(2*i0an)) + c.R*T/(c.alpha_cat*c.F)*asinh(j./(2*i0cat));
+sigma = (0.00514*c.lam - 0.00326)*exp(1268*(1/303 - 1/T));
+V = Voc + Vact + c.delta./sigma.*j;
+end
+
+
+function [P_EL, P_aux, P_charge, P_discharge, P_curtailed, E, C_B, E_start, refilled_pass1] = ...
+         priority_rule(P_RES, d, e_aux_HBR, P_EL_rated, P_min)
+% Every hour: ASU + HBR first, battery refill second, electrolyzer third.
+% The electrolyzer runs when the surplus after the ASU + HBR (actual demand) is at
+% least P_min, and the refill never pushes it below P_min. When it is off, the
+% leftover refills the battery and the rest is curtailed. The decade is run twice
+% so that the battery is cyclic.
+N = numel(P_RES);
+P_aux = e_aux_HBR*d/1000;                % MW
+P_EL = zeros(N,1);
+P_charge = zeros(N,1);
+P_discharge = zeros(N,1);
+P_curtailed = zeros(N,1);
+R_end = zeros(N,1);
+R = 0;
+C_B = 0;
+R_start = 0;
+refilled_pass1 = false;
+for pass = 1:2
+    if pass == 2
+        R_start = R;
+    end
+    for t = 1:N
+        R_before = R;
+        surplus = P_RES(t) - P_aux(t);
+        if surplus < 0                           % renewables cannot cover the ASU + HBR
+            P_discharge(t) = -surplus;
+            P_charge(t) = 0;
+            P_EL(t) = 0;
+            P_curtailed(t) = 0;
+            R = R - surplus;
+        elseif surplus >= P_min                  % electrolyzer on (actual hourly demand)
+            recharge = min(R, surplus - P_min);
+            P_charge(t) = recharge;
+            P_discharge(t) = 0;
+            P_EL(t) = min(P_EL_rated, surplus - recharge);
+            P_curtailed(t) = surplus - recharge - P_EL(t);
+            R = R - recharge;
+        else                                     % electrolyzer off
+            recharge = min(R, surplus);
+            P_charge(t) = recharge;
+            P_discharge(t) = 0;
+            P_EL(t) = 0;
+            P_curtailed(t) = surplus - recharge;
+            R = R - recharge;
+        end
+        C_B = max(C_B, R);
+        R_end(t) = R;
+        if pass == 1 && R_before > 0 && R == 0
+            refilled_pass1 = true;
+        end
+    end
+end
+E = C_B - R_end;
+E_start = C_B - R_start;
+end
+
+
+function v = percentile_simple(x, p)
+% p-th percentile without the Statistics Toolbox (nearest rank)
+x = sort(x(~isnan(x)));
+if isempty(x)
+    v = NaN;
+    return;
+end
+v = x(max(1, ceil(p/100*numel(x))));
+end
+
+
+function [d, M, S] = lp_storage(g, d_prev, Dmin, Dmax, Rmax, options)
+% Tully Eq. 10 for a given hydrogen production g, exactly as in the paper:
+% minimize S; M_t = M_t-1 + g_t - d_t; 0 <= M_t <= S; Dmin <= d_t <= Dmax;
+% |d_t - d_t-1| <= Rmax (t = 2..N); M_0 = M_N.
+% If d_prev is given (C4): keep S at its minimum and take, among the schedules with
+% that same storage, the one closest to d_prev (sum of |d - d_prev|).
+N = numel(g);
+t = (1:N)';
+prev = [N; (1:N-1)'];
+nv = 2*N + 1;                            % x = [d; M; S]
+
+Aeq = sparse([t; t; t], [t; N+t; N+prev], [ones(N,1); ones(N,1); -ones(N,1)], N, nv);
+A_st = sparse([t; t], [N+t; nv*ones(N,1)], [ones(N,1); -ones(N,1)], N, nv);
+r = (1:N-1)';
+A_r = sparse([r; r], [r+1; r], [ones(N-1,1); -ones(N-1,1)], N-1, nv);
+A = [A_st; A_r; -A_r];
+b = [zeros(N,1); Rmax*ones(2*(N-1),1)];
+lb = [Dmin*ones(N,1); zeros(N+1,1)];
+ub = [Dmax*ones(N,1); inf(N+1,1)];
+f = [zeros(2*N,1); 1];
+
+[x,~,flag] = linprog(f, A, b, Aeq, g, lb, ub, options);
+assert(flag == 1, 'Storage LP did not reach a confirmed optimum.');
+d = x(1:N);
+M = x(N+1:2*N);
+S = x(nv);
+
+if ~isempty(d_prev)
+    nv2 = nv + N;                        % x = [d; M; S; u], u >= |d - d_prev|
+    Aeq2 = [Aeq, sparse(N,N)];
+    A_up = sparse([t; t], [t; nv+t], [ones(N,1); -ones(N,1)], N, nv2);
+    A_dn = sparse([t; t], [t; nv+t], [-ones(N,1); -ones(N,1)], N, nv2);
+    A2 = [A, sparse(size(A,1),N); A_up; A_dn];
+    b2 = [b; d_prev; -d_prev];
+    lb2 = [lb; zeros(N,1)];
+    ub2 = [ub; inf(N,1)];
+    ub2(nv) = S*(1 + 1e-6);              % keep the minimum storage
+    f2 = [zeros(nv,1); ones(N,1)];
+    [x2,~,flag2] = linprog(f2, A2, b2, Aeq2, g, lb2, ub2, options);
+    if flag2 == 1
+        d = x2(1:N);
+        M = x2(N+1:2*N);
+        S = x2(nv);
+    else
+        warning('Closest-schedule step failed in this round; using the plain Eq. 10 schedule.');
+    end
+end
+end
